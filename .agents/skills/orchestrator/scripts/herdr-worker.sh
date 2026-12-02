@@ -53,9 +53,10 @@
 #   so a 3 can come one read late. prompt sends only with 200 ms left and gives Herdr's delivery what
 #   is left, not the whole --timeout. So ready on Codex needs --timeout 3500 or more to return 0 (1500
 #   to confirm a dialog), and start needs Codex's own start-up time on top.
-# mcp (mode B Codex) sends `/mcp verbose` under prompt's last-moment check (only Codex's empty composer
-#   takes it; a dialog is 5, anything else 3, nothing sent), then reads the list Codex prints into its
-#   transcript: no turn opens, the composer is empty again, and the lifecycle state never changes. 0:
+# mcp (mode B Codex) sends `/mcp verbose` to Codex's empty composer after two identical screen reads
+#   one read interval apart (250 ms). A dialog is 5. Other input or too little time to settle, send
+#   and read is 3 with the screen, and nothing is sent. It reads the list Codex prints into its
+#   transcript. No turn opens, the composer is empty again, and the lifecycle state never changes. 0:
 #   {id, agent_name, state, servers: [{name, environment, status, tools, tool_names}], connected:
 #   {NAME: [TOOL...]}}, tool_names for connected servers only, environment the word Codex prints in a
 #   server row's note (null when the row has none). It is what the agent really has connected, Codex's own
@@ -1323,7 +1324,7 @@ cmd_mcp() {
   require --run "$RUN" --id "$ID"
   setup_run
   parse_timeout 15000
-  local deadline=$(($(now_ms) + T)) before res reason=""
+  local deadline=$(($(now_ms) + T)) previous="" before res reason=""
   load_worker
   mode_b_worker
   [ "$(wf harness)" = codex ] || fail 64 usage "mcp is for mode B Codex workers; $ID runs $(wf harness)"
@@ -1332,21 +1333,28 @@ cmd_mcp() {
   if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked)$ ]]; then
     fail 64 turn_open "turn $(wf turn) is still open: wait for it to end first"
   fi
-  case $AGENT_STATUS in
-    blocked) emit_b 5 "$(screen_text)" ;;
-    working) fail 64 agent_working "agent $(wf agent_name) is working: wait for it to settle first" ;;
-  esac
-  # The same last-moment check as prompt: only Codex's empty composer takes the command; a dialog is 5,
-  # anything else 3, and nothing is sent.
-  if ! codex_screen; then
-    [ "$CODEX_SCREEN" != dialog ] || { AGENT_STATUS=blocked; emit_b 5 "$CODEX_TEXT"; }
-    emit_b 3 "$CODEX_TEXT"
-  fi
+  # Only Codex's empty composer takes the command. Let the screen settle before taking the anchor.
+  while :; do
+    case $AGENT_STATUS in
+      blocked) emit_b 5 "$(screen_text)" ;;
+      working) fail 64 agent_working "agent $(wf agent_name) is working: wait for it to settle first" ;;
+    esac
+    if ! codex_screen; then
+      [ "$CODEX_SCREEN" != dialog ] || { AGENT_STATUS=blocked; emit_b 5 "$CODEX_TEXT"; }
+      emit_b 3 "$CODEX_TEXT"
+    fi
+    [ "$CODEX_TEXT" != "$previous" ] || break
+    # A list already on screen could be taken for this call's, even if it scrolls out while waiting.
+    [ "$(mcp_parse "$CODEX_TEXT" "" | jq -r .reason)" != list_on_screen ] ||
+      fail 1 mcp_unreadable "an MCP list is already on screen, so a new one can't be told from it; nothing was sent" \
+        "$(jq -cn --arg s "$CODEX_TEXT" '{reason: "list_on_screen", sent: false, screen: $s}')"
+    previous=$CODEX_TEXT
+    # Leave an interval for another sample and two for delivery and a read.
+    [ "$((deadline - $(now_ms)))" -ge "$((3 * READ_MS))" ] || emit_b 3 "$CODEX_TEXT"
+    nap "$READ_MS" "$deadline"
+    agent_check || emit_b 4
+  done
   before=$CODEX_TEXT
-  # A list already on screen could be taken for this call's: nothing is sent.
-  [ "$(mcp_parse "$before" "" | jq -r .reason)" != list_on_screen ] ||
-    fail 1 mcp_unreadable "an MCP list is already on screen, so a new one can't be told from it; nothing was sent" \
-      "$(jq -cn --arg s "$before" '{reason: "list_on_screen", sent: false, screen: $s}')"
   # Delivery needs time left for it and a read; otherwise nothing is sent (3).
   [ "$((deadline - $(now_ms)))" -ge "$((2 * READ_MS))" ] || emit_b 3 "$before"
   if ! hcall agent prompt "$(wf agent_name)" "/mcp verbose"; then
