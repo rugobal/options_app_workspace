@@ -20,13 +20,15 @@
 # Space and tabs. At the run's first launch, hc-worker.sh reads the conductor's herdr.space label
 # (hc get <conductor> --json), reserves the run's session (HC_SESSION or "default"), space,
 # conductor and the worker's starting entry in <run>/workers.json under the lock before spawning,
-# then pins the conductor (hc label <conductor> herdr.pinned=1). Without a conductor space, the run
-# gets a new space id orch-<run tag> and tries to name it "run <run slug>" (or --workspace-label).
-# Later launches and later sessions reuse the recorded space; any call from a different hc session
-# exits 64 (other_session) before any hc or process action. Each worker runs in its own terminal
-# labelled orch.run, orch.id, herdr.space and herdr.tab=orch-<run tag>-<id>, then best-effort
-# renamed with `herdr-app do tab.rename`; tab_named records whether the app window accepted the
-# rename, and status retries unnamed tabs (and an unnamed new space).
+# then checks that the recorded conductor (if live) carries herdr.pinned=1 and sets it if not. A
+# failed pin never fails a launch (recorded as pinned: false and retried on the next launch).
+# Without a conductor space, the run gets a new space id orch-<run tag> and tries to name it
+# "run <run slug>" (or --workspace-label). Later launches and later sessions reuse the recorded
+# space; any call from a different hc session exits 64 (other_session) before any hc or process
+# action. Each worker runs in its own terminal labelled orch.run, orch.id, herdr.space and
+# herdr.tab=orch-<run tag>-<id>, then best-effort renamed with `herdr-app do tab.rename`; tab_named
+# records whether the app window accepted the rename, and status retries unnamed tabs (and an
+# unnamed new space).
 #
 # launch (mode A) runs --cmd-file headless in its own session and process group (setsid), with
 #   HC_TERMINAL_ID unset (removing caller identity; see Known limits) and HC_SCOPE kept. stdout goes
@@ -77,8 +79,13 @@
 #   records tab_named false and status retries when a window is open.
 # - state works through the live runner polling out/<id>.mark; once the runner exits, no new mark
 #   can be shown.
+# - Overlapping state calls for one worker can commit shown in reverse order if both confirm against
+#   hc before writing workers.json.
 # - A mark queued just before the worker exits can be superseded by the final status or land right
 #   after it during the exit transition.
+# - The runner's OSC display filter is line-oriented: partial lines without a newline wait until a
+#   newline or EOF, and removing an OSC sequence does not insert an escape boundary if a stray ESC
+#   immediately preceded it.
 # - If hc recovers a lost terminal into a replacement shell during startup before launch finishes,
 #   startup cleanup or PID capture can act on that replacement.
 # - A runner whose orch.run label was removed by hand is skipped with its live HC_SCOPE, so detached
@@ -198,7 +205,10 @@ emit() {  # emit EXIT OBJECT: print the call's result, with ok set from EXIT, an
   exit "$st"
 }
 
-as_json() { jq -c . <<< "$1" 2> /dev/null || jq -cn --arg t "$1" '$t'; }
+as_json() {  # parse the whole string as one JSON value, else encode it as a JSON string
+  jq -cs 'if length == 1 then .[0] else error("not a single JSON value") end' <<< "$1" 2> /dev/null ||
+    jq -cn --arg t "$1" '$t'
+}
 now() { date -Iseconds; }
 now_ms() { date +%s%3N; }
 nap() {  # nap MS DEADLINE_MS: sleep MS, but never past the deadline
@@ -227,7 +237,8 @@ hcall() {  # hcall ARGS...: env -u HC_TERMINAL_ID hc ARGS; stdout in HOUT, stder
   return 1
 }
 herr_kind() { jq -r '.error.kind // empty' <<< "$HERR" 2> /dev/null || true; }
-hc_detail() {  # hc_detail: hc's stderr JSON enriched with the failed command's real exit_code
+is_not_found() { [ "$HSTATUS" = 3 ] || [ "$(herr_kind)" = not_found ]; }
+hc_detail() {  # hc_detail: hc's stderr parsed as one JSON value (or text fallback), enriched with real exit_code
   jq -cn --argjson st "$HSTATUS" --argjson d "$(as_json "$HERR")" \
     'if ($d | type) == "object" then $d + {exit_code: $st} else {exit_code: $st, output: $d} end'
 }
@@ -235,7 +246,7 @@ hc_fail() { fail 1 hc_error "hc ${1:-} failed (exit $HSTATUS)" "$(hc_detail)"; }
 h() { hcall "$@" || hc_fail "$@"; }
 hlook() {  # hlook ARGS...: 0 when hc has the terminal, 1 when not_found; any other error fails
   hcall "$@" && return 0
-  if [ "$HSTATUS" = 3 ] || [ "$(herr_kind)" = not_found ]; then return 1; fi
+  if is_not_found; then return 1; fi
   hc_fail "$@"
 }
 
@@ -335,6 +346,22 @@ run_slug() {  # the run folder's name without its date, whole words up to 8 char
   printf '%s' "${slug:-run}"
 }
 
+check_reg_json() {  # check_reg_json JSON: verify run path and hc session on a registry snapshot
+  local owner reg_sess
+  owner=$(jq -r 'if type == "object" and (.workers | type) == "array" then (.run // "") else error("not a registry") end' <<< "$1" 2> /dev/null) ||
+    fail 1 corrupt_registry "$REG is not a worker registry"
+  [ "$owner" = "$RUN" ] ||
+    fail 64 foreign_registry "$REG was written for run $owner, not $RUN: a copied registry is refused"
+  reg_sess=$(jq -r '.session // empty' <<< "$1" 2> /dev/null || true)
+  [ -z "$reg_sess" ] || [ "$reg_sess" = "$SESSION" ] ||
+    fail 64 other_session "$REG belongs to hc session $reg_sess, not $SESSION"
+}
+
+check_unique_id() {  # check_unique_id REG_JSON: refuse exact or case-insensitive duplicate worker ids
+  [ -z "$(jq -r --arg id "$ID" '.workers[] | select((.id | ascii_downcase) == ($id | ascii_downcase)) | .id' <<< "$1")" ] ||
+    fail 64 duplicate_id "worker $ID conflicts with an existing worker id in $REG; a retry takes the next attempt number"
+}
+
 setup_run() {
   [ -d "$RUN" ] || fail 64 usage "--run is not a directory: $RUN"
   RUN=$(cd "$RUN" && pwd -P)
@@ -342,14 +369,7 @@ setup_run() {
   SLUG=$(run_slug)
   RUNTAG=$(printf '%s' "$RUN" | sha1sum | cut -c1-4)
   [ -s "$REG" ] || return 0
-  local owner reg_sess
-  owner=$(jq -r 'if type == "object" and (.workers | type) == "array" then (.run // "") else error("not a registry") end' "$REG" 2> /dev/null) ||
-    fail 1 corrupt_registry "$REG is not a worker registry"
-  [ "$owner" = "$RUN" ] ||
-    fail 64 foreign_registry "$REG was written for run $owner, not $RUN: a copied registry is refused"
-  reg_sess=$(jq -r '.session // empty' "$REG" 2> /dev/null || true)
-  [ -z "$reg_sess" ] || [ "$reg_sess" = "$SESSION" ] ||
-    fail 64 other_session "$REG belongs to hc session $reg_sess, not $SESSION"
+  check_reg_json "$(< "$REG")"
 }
 
 LOCKED=0
@@ -368,7 +388,7 @@ reg_read() {
   if [ -s "$REG" ]; then
     cat "$REG"
   else
-    jq -cn --arg r "$RUN" '{run: $r, session: null, space: null, space_new: false, space_label: null, space_named: null, conductor: null, workers: []}'
+    jq -cn --arg r "$RUN" '{run: $r, session: null, space: null, space_new: false, space_label: null, space_named: null, conductor: null, pinned: false, workers: []}'
   fi
 }
 reg_try() {  # reg_try [jq options...] FILTER: rewrite the registry; status 1, file unchanged, on any failure
@@ -388,10 +408,18 @@ reg_apply() { reg_try "$@" || fail 1 registry_write "could not rewrite $REG; it 
 
 W=""   # the current worker's registry entry
 load_worker() {
-  W=$(reg_read | jq -c --arg id "$ID" '.workers[] | select(.id == $id)')
+  local snap
+  snap=$(reg_read)
+  check_reg_json "$snap"
+  W=$(jq -c --arg id "$ID" '.workers[] | select(.id == $id)' <<< "$snap")
   [ -n "$W" ] || fail 64 unknown_id "no worker $ID in $REG"
 }
-reload_worker() { W=$(reg_read | jq -c --arg id "$ID" '.workers[] | select(.id == $id)'); }
+reload_worker() {
+  local snap
+  snap=$(reg_read)
+  check_reg_json "$snap"
+  W=$(jq -c --arg id "$ID" '.workers[] | select(.id == $id)' <<< "$snap")
+}
 wf() { jq -r --arg k "$1" '.[$k] // empty | if type == "object" or type == "array" then tojson else . end' <<< "$W"; }
 update_worker() {  # update_worker PATCH [jq options...]: merge PATCH (evaluated on the entry) into it
   local patch=$1
@@ -442,35 +470,47 @@ app_for_harness() {
 # ---- hc terminal ownership and presence
 
 TERM_ERR=""
-terminal_ours_try() {  # 0: ours (HOUT: hc get), 1: absent or not ours, 2: hc error (TERM_ERR set)
+TERM_KIND=""
+terminal_ours_try() {  # 0: ours (HOUT: hc get), 1: absent/foreign (TERM_KIND set), 2: hc error (TERM_ERR set)
   local pane tpid agent
-  TERM_ERR=""
+  TERM_ERR="" TERM_KIND=absent
   pane=$(wf pane_id) tpid=$(wf terminal_pid)
   if [ -n "$pane" ] && [ -n "$tpid" ] && [ "$tpid" != null ]; then
     if ! hcall get --json "$pane"; then
-      if [ "$HSTATUS" = 3 ] || [ "$(herr_kind)" = not_found ]; then return 1; fi
+      if is_not_found; then TERM_KIND=absent; return 1; fi
+      TERM_KIND=error
       TERM_ERR=$(jq -cn --arg m "hc get failed (exit $HSTATUS)" --argjson d "$(hc_detail)" \
         '{code: "hc_error", message: $m, detail: $d}')
       return 2
     fi
-    jq -e --argjson p "$tpid" --arg r "$RUNTAG" \
-      '.pid == $p and .labels["orch.run"] == $r' <<< "$HOUT" > /dev/null
-    return $?
+    if jq -e --argjson p "$tpid" --arg r "$RUNTAG" \
+      '.pid == $p and .labels["orch.run"] == $r' <<< "$HOUT" > /dev/null; then
+      TERM_KIND=ours
+      return 0
+    fi
+    TERM_KIND=foreign
+    return 1
   fi
   # A reserved starting/closing entry whose launch died before pane_id was saved: locate by unique agent_name.
   if [ -z "$pane" ] && [[ $(wf state) =~ ^(starting|closing)$ ]]; then
     agent=$(wf agent_name)
-    [ -n "$agent" ] || return 1
+    [ -n "$agent" ] || { TERM_KIND=absent; return 1; }
     if ! hcall get --json "$agent"; then
-      if [ "$HSTATUS" = 3 ] || [ "$(herr_kind)" = not_found ]; then return 1; fi
+      if is_not_found; then TERM_KIND=absent; return 1; fi
+      TERM_KIND=error
       TERM_ERR=$(jq -cn --arg m "hc get failed (exit $HSTATUS)" --argjson d "$(hc_detail)" \
         '{code: "hc_error", message: $m, detail: $d}')
       return 2
     fi
-    jq -e --arg r "$RUNTAG" --arg id "$ID" \
-      '.labels["orch.run"] == $r and .labels["orch.id"] == $id' <<< "$HOUT" > /dev/null
-    return $?
+    if jq -e --arg r "$RUNTAG" --arg id "$ID" \
+      '.labels["orch.run"] == $r and .labels["orch.id"] == $id' <<< "$HOUT" > /dev/null; then
+      TERM_KIND=ours
+      return 0
+    fi
+    TERM_KIND=foreign
+    return 1
   fi
+  TERM_KIND=absent
   return 1
 }
 
@@ -544,17 +584,21 @@ our_ancestors() {  # PIDs from $$ up to PID 1, never signalled by scope cleanup
   done
 }
 
-scope_excluded() {  # scope_excluded SCOPE: 0 if SCOPE must not be swept (conductor, another worker, or a live terminal at pane_id)
-  local scope=$1 caddr cpid cs other pane ppid ps
+scope_excluded() {  # scope_excluded SCOPE: 0 if SCOPE must not be swept (conductor, another worker, live terminal, or lookup error)
+  local scope=$1 caddr cpid cs other target pane agent ppid ps
   [ -n "$scope" ] && [ "$scope" != null ] || return 0
   [ -z "$CONDUCTOR_SCOPE" ] || [ "$scope" != "$CONDUCTOR_SCOPE" ] || return 0
-  # Conductor terminal (current session's and the registry's recorded one).
+  # Conductor terminal (current session's and the registry's recorded one). Fail closed on lookup errors.
   for caddr in "$CONDUCTOR" "$([ -n "${REG:-}" ] && [ -s "$REG" ] && reg_read | jq -r '.conductor // empty' || true)"; do
     [ -n "$caddr" ] || continue
-    if hcall get --json "$caddr" && [ "$(jq -r '.state // empty' <<< "$HOUT")" = live ]; then
-      cpid=$(jq -r '.pid // empty' <<< "$HOUT")
-      cs=$(proc_scope "$cpid")
-      [ -z "$cs" ] || [ "$scope" != "$cs" ] || return 0
+    if hcall get --json "$caddr"; then
+      if [ "$(jq -r '.state // empty' <<< "$HOUT")" = live ]; then
+        cpid=$(jq -r '.pid // empty' <<< "$HOUT")
+        cs=$(proc_scope "$cpid")
+        [ -z "$cs" ] || [ "$scope" != "$cs" ] || return 0
+      fi
+    elif ! is_not_found; then
+      return 0
     fi
   done
   # Any other worker's recorded scope in this run.
@@ -563,13 +607,21 @@ scope_excluded() {  # scope_excluded SCOPE: 0 if SCOPE must not be swept (conduc
       [ -z "$other" ] || [ "$scope" != "$other" ] || return 0
     done < <(reg_read | jq -r --arg id "${ID:-}" '.workers[] | select(.id != $id and .hc_scope != null and .hc_scope != "") | .hc_scope')
   fi
-  # If a terminal at pane_id is still live (e.g. close refused to kill an unowned terminal), never sweep its scope.
+  # If a terminal at pane_id or agent_name is still live (or cannot be verified), never sweep its scope.
   pane=$([ -n "$W" ] && wf pane_id || true)
-  if [ -n "$pane" ] && hcall get --json "$pane" && [ "$(jq -r '.state // empty' <<< "$HOUT")" = live ]; then
-    ppid=$(jq -r '.pid // empty' <<< "$HOUT")
-    ps=$(proc_scope "$ppid")
-    [ -z "$ps" ] || [ "$scope" != "$ps" ] || return 0
-  fi
+  agent=$([ -n "$W" ] && wf agent_name || true)
+  for target in "$pane" "$agent"; do
+    [ -n "$target" ] || continue
+    if hcall get --json "$target"; then
+      if [ "$(jq -r '.state // empty' <<< "$HOUT")" = live ]; then
+        ppid=$(jq -r '.pid // empty' <<< "$HOUT")
+        ps=$(proc_scope "$ppid")
+        [ -z "$ps" ] || [ "$scope" != "$ps" ] || return 0
+      fi
+    elif ! is_not_found; then
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -619,57 +671,105 @@ stop_scope() {  # stop_scope SCOPE: SCOPE_STOPPED = not_running, stopped, killed
   SCOPE_STOPPED=survived
 }
 
-cleanup_after_failure() {  # a failed launch leaves no terminal and no worker behind
+cleanup_after_failure() {  # a failed launch leaves no terminal behind; lookup/kill errors stay closing
   [ -n "$CLEANUP_AGENT" ] || [ -n "$CLEANUP_PANE" ] || return 0
-  local pane="" term_found=0 term_ours=0 closed=0 cpid i
+  local pane="" term_state=lookup_error kill_ok=0 closed=0 cpid i
   STOPPED="" SCOPE_STOPPED=""
-  # Find the terminal by its unique agent_name first (covers a partial hc run with no stdout address),
-  # then verify its orch.run label before any kill or rm.
-  if [ -n "$CLEANUP_AGENT" ] && hcall get --json "$CLEANUP_AGENT"; then
-    term_found=1
-    if jq -e --arg r "$RUNTAG" '.labels["orch.run"] == $r' <<< "$HOUT" > /dev/null 2>&1; then
-      pane=$(jq -r '.address // empty' <<< "$HOUT" 2> /dev/null || true)
-      term_ours=1
+  # Find the terminal by its unique agent_name (requiring both orch.run and orch.id), falling back
+  # to CLEANUP_PANE only on authoritative not_found. Any non-not_found lookup error stays lookup_error.
+  if [ -n "$CLEANUP_AGENT" ]; then
+    if hcall get --json "$CLEANUP_AGENT"; then
+      if jq -e --arg r "$RUNTAG" --arg id "${ID:-}" \
+        '.labels["orch.run"] == $r and .labels["orch.id"] == $id' <<< "$HOUT" > /dev/null 2>&1; then
+        pane=$(jq -r '.address // empty' <<< "$HOUT" 2> /dev/null || true)
+        term_state=ours
+      else
+        term_state=foreign
+      fi
+    elif is_not_found; then
+      if [ -n "$CLEANUP_PANE" ]; then
+        if hcall get --json "$CLEANUP_PANE"; then
+          if jq -e --arg r "$RUNTAG" --arg id "${ID:-}" \
+            '.labels["orch.run"] == $r and .labels["orch.id"] == $id' <<< "$HOUT" > /dev/null 2>&1; then
+            pane=$(jq -r '.address // empty' <<< "$HOUT" 2> /dev/null || true)
+            term_state=ours
+          else
+            term_state=foreign
+          fi
+        elif is_not_found; then
+          term_state=absent
+        else
+          term_state=lookup_error
+        fi
+      else
+        term_state=absent
+      fi
+    else
+      term_state=lookup_error
     fi
-  elif [ -n "$CLEANUP_PANE" ] && hcall get --json "$CLEANUP_PANE"; then
-    term_found=1
-    if jq -e --arg r "$RUNTAG" --arg id "${ID:-}" \
-      '.labels["orch.run"] == $r and .labels["orch.id"] == $id' <<< "$HOUT" > /dev/null 2>&1; then
-      pane=$(jq -r '.address // empty' <<< "$HOUT" 2> /dev/null || true)
-      term_ours=1
+  elif [ -n "$CLEANUP_PANE" ]; then
+    if hcall get --json "$CLEANUP_PANE"; then
+      if jq -e --arg r "$RUNTAG" --arg id "${ID:-}" \
+        '.labels["orch.run"] == $r and .labels["orch.id"] == $id' <<< "$HOUT" > /dev/null 2>&1; then
+        pane=$(jq -r '.address // empty' <<< "$HOUT" 2> /dev/null || true)
+        term_state=ours
+      else
+        term_state=foreign
+      fi
+    elif is_not_found; then
+      term_state=absent
+    else
+      term_state=lookup_error
     fi
   fi
-  if [ "$term_ours" = 1 ] && [ -n "$pane" ]; then
+
+  if [ "$term_state" = ours ] && [ -n "$pane" ]; then
     if [ -z "$CLEANUP_SCOPE" ]; then
       cpid=$(jq -r '.pid // empty' <<< "$HOUT" 2> /dev/null || true)
       [ -z "$cpid" ] || CLEANUP_SCOPE=$(proc_scope "$cpid")
     fi
-    hcall kill --json "$pane" || true
-    for ((i = 0; i < 20; i++)); do
-      hcall get --json "$pane" || break
-      [ "$(jq -r '.state // empty' <<< "$HOUT" 2> /dev/null || true)" != live ] && break
-      sleep 0.1
-    done
+    if [ "$(jq -r '.state // empty' <<< "$HOUT" 2> /dev/null || true)" != live ]; then
+      kill_ok=1
+    elif hcall kill --json "$pane" || is_not_found || [ "$HSTATUS" = 11 ] || [ "$(herr_kind)" = finished ]; then
+      for ((i = 0; i < 20; i++)); do
+        if hcall get --json "$pane"; then
+          if [ "$(jq -r '.state // empty' <<< "$HOUT" 2> /dev/null || true)" != live ]; then
+            kill_ok=1
+            break
+          fi
+        elif is_not_found; then
+          kill_ok=1
+          break
+        else
+          break
+        fi
+        sleep 0.1
+      done
+    fi
   fi
+
   if [ -z "$CLEANUP_PGID" ] && [ -n "${OUT:-}" ] && [ -n "${ID:-}" ] && [ -n "$W" ] && read_started; then
     CLEANUP_PGID=$(jq -r '.pgid // empty' <<< "$STARTED" 2> /dev/null || true)
     CLEANUP_LSTART=$(jq -r '.leader_start // empty' <<< "$STARTED" 2> /dev/null || true)
     [ -n "$CLEANUP_SCOPE" ] || CLEANUP_SCOPE=$(jq -r '.hc_scope // empty' <<< "$STARTED" 2> /dev/null || true)
   fi
   [ -z "$CLEANUP_PGID" ] || stop_group "$CLEANUP_PGID" "$CLEANUP_LSTART"
-  if [ "$term_ours" = 1 ] || [ "$term_found" = 0 ]; then
+
+  # Sweep HC_SCOPE only when hc confirmed the terminal is ours (and stopped) or authoritatively absent.
+  if { [ "$term_state" = ours ] && [ "$kill_ok" = 1 ]; } || [ "$term_state" = absent ]; then
     [ -z "$CLEANUP_SCOPE" ] || stop_scope "$CLEANUP_SCOPE"
   fi
-  if [ "$term_ours" = 1 ] && [ -n "$pane" ]; then
-    if hcall rm --json "$pane" || [ "$HSTATUS" = 3 ] || [ "$(herr_kind)" = not_found ]; then
+
+  if [ "$term_state" = ours ] && [ "$kill_ok" = 1 ] && [ -n "$pane" ]; then
+    if hcall rm --json "$pane" || is_not_found; then
       closed=1
     fi
-  elif [ "$term_found" = 0 ]; then
-    # A reserved starting entry whose terminal never existed or is already gone closes cleanly.
+  elif [ "$term_state" = absent ]; then
+    # Authoritative not_found: reserved starting entry whose terminal is gone closes cleanly.
     closed=1
   fi
   [ -n "${REG:-}" ] && [ -n "$ID" ] || return 0
-  # closed only when the terminal is gone and the worker stopped; else closing, which a later close finishes.
+  # closed only when the terminal is verified gone and the worker stopped; else closing for retry.
   if [ "$closed" = 1 ] && [ "$STOPPED" != survived ] && [ "$SCOPE_STOPPED" != survived ]; then
     transition_try closed '{closed_at: $t, error: $m}' --arg t "$(now)" --arg m "$1"
   else
@@ -1010,35 +1110,40 @@ wait_a() {
     case $(wf state) in finished|stopped|lost|closing|closed) emit_outcome ;; esac
     if read_exit_record; then record_outcome; emit_outcome; fi
     read_started || true
-    local present=0
-    pane_present && present=1
-    if [ -n "$STARTED" ] && ! supervisor_alive; then
-      # The supervisor is gone. Its record may have landed a moment ago.
-      if read_exit_record; then record_outcome; emit_outcome; fi
-      group_of_worker
-      if group_ours "$PG" "$LS"; then
-        if [ "$present" = 0 ]; then
-          # No terminal and no runner: nothing supervises the worker any more, so it stops here.
-          stop_group "$PG" "$LS"
-          transition lost '{exit_code: null, ended_at: $t, killed_worker: $k}' --arg t "$(now)" --arg k "$STOPPED"
+    local present=0 target=""
+    if pane_present; then
+      present=1
+      target=$(jq -r '.address // empty' <<< "$HOUT")
+    fi
+    if [ "$(wf state)" != starting ]; then
+      if [ -n "$STARTED" ] && ! supervisor_alive; then
+        # The supervisor is gone. Its record may have landed a moment ago.
+        if read_exit_record; then record_outcome; emit_outcome; fi
+        group_of_worker
+        if group_ours "$PG" "$LS"; then
+          if [ "$present" = 0 ]; then
+            # No terminal and no runner: nothing supervises the worker any more, so it stops here.
+            stop_group "$PG" "$LS"
+            transition lost '{exit_code: null, ended_at: $t, killed_worker: $k}' --arg t "$(now)" --arg k "$STOPPED"
+            emit_outcome
+          fi
+          # The terminal is there but the supervisor is not: the worker runs on unreaped; look again.
+        else
+          transition lost '{exit_code: null, ended_at: $t}' --arg t "$(now)"
           emit_outcome
         fi
-        # The terminal is there but the supervisor is not: the worker runs on unreaped; look again.
-      else
+      elif [ -z "$STARTED" ] && [ "$present" = 0 ]; then
+        # The terminal went before the supervisor ever started.
         transition lost '{exit_code: null, ended_at: $t}' --arg t "$(now)"
         emit_outcome
       fi
-    elif [ -z "$STARTED" ] && [ "$present" = 0 ]; then
-      # The terminal went before the supervisor ever started.
-      transition lost '{exit_code: null, ended_at: $t}' --arg t "$(now)"
-      emit_outcome
     fi
     left=$((deadline - $(now_ms)))
     if [ "$left" -le 0 ]; then
       emit 3 "$(jq -c '{id, state, exit_code: null, timed_out: true, pane_gone: false, out_log}' <<< "$W")"
     fi
     slice=$((left < 3000 ? left : 3000))
-    if [ "$present" = 1 ] && [ -n "$STARTED" ] && [ "$marker_seen" = 0 ] && [ "$slice" -ge 100 ]; then
+    if [ "$present" = 1 ] && [ -n "$target" ] && [ -n "$STARTED" ] && [ "$marker_seen" = 0 ] && [ "$slice" -ge 100 ]; then
       # Recheck the exit record immediately before subscribing so a completion during the checks
       # above is never missed; the 3 s slice bounds any completion in the remaining gap.
       if read_exit_record; then record_outcome; emit_outcome; fi
@@ -1046,7 +1151,7 @@ wait_a() {
       # The marker only wakes this loop; the exit record decides. A marker without a record switches
       # to polling every 2 s. A blocked/error status also ends hc wait --output at once, so nap
       # briefly if no exit record is present yet.
-      if hcall wait --json "$(wf pane_id)" --output "$needle" --timeout "$slice_s"; then
+      if hcall wait --json "$target" --output "$needle" --timeout "$slice_s"; then
         reason=$(jq -r '.reason // empty' <<< "$HOUT")
         case $reason in
           output) read_exit_record || marker_seen=1 ;;
@@ -1063,6 +1168,28 @@ wait_a() {
       nap "$([ "$marker_seen" = 1 ] && echo 2000 || echo 1000)" "$deadline"
     fi
   done
+}
+
+ensure_conductor_pinned() {  # ensure recorded conductor (if live) has herdr.pinned=1; never fails launch
+  local cond
+  cond=$(reg_read | jq -r '.conductor // empty')
+  [ -n "$cond" ] || return 0
+  if ! hcall get --json "$cond"; then
+    is_not_found || reg_try '.pinned = false' || true
+    return 0
+  fi
+  if [ "$(jq -r '.state // empty' <<< "$HOUT")" != live ]; then
+    return 0
+  fi
+  if [ "$(jq -r '.labels["herdr.pinned"] // empty' <<< "$HOUT")" = 1 ]; then
+    reg_try '.pinned = true' || true
+    return 0
+  fi
+  if hcall label --json "$cond" herdr.pinned=1; then
+    reg_try '.pinned = true' || true
+  else
+    reg_try '.pinned = false' || true
+  fi
 }
 
 cmd_launch() {
@@ -1082,14 +1209,15 @@ cmd_launch() {
   TOKEN=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
   TAB="orch-$RUNTAG-$ID"
 
-  local space space_new=false space_label="" space_named=null first_launch=0 cspace
+  local reg_snap space space_new=false space_label="" space_named=null first_launch=0 cspace
   local pane tpid="" hscope="" tab_named=false i entry
 
   lock
-  [ -z "$(reg_read | jq -r --arg id "$ID" '.workers[] | select(.id == $id) | .id')" ] ||
-    fail 64 duplicate_id "worker $ID is already in $REG; a retry takes the next attempt number"
+  reg_snap=$(reg_read)
+  check_reg_json "$reg_snap"
+  check_unique_id "$reg_snap"
 
-  space=$(reg_read | jq -r '.space // empty')
+  space=$(jq -r '.space // empty' <<< "$reg_snap")
   if [ -z "$space" ]; then
     first_launch=1
     h get --json "$CONDUCTOR"
@@ -1120,7 +1248,7 @@ cmd_launch() {
   if [ "$first_launch" = 1 ]; then
     reg_apply --argjson e "$entry" --arg sess "$SESSION" --arg sp "$space" --arg cond "$CONDUCTOR" \
       --argjson sn "$space_new" --arg sl "$space_label" --argjson snamed "$space_named" \
-      '.session = $sess | .space = $sp | .conductor = $cond | .space_new = $sn
+      '.session = $sess | .space = $sp | .conductor = $cond | .pinned = false | .space_new = $sn
        | .space_label = (if $sl == "" then null else $sl end) | .space_named = $snamed
        | .workers += [$e]'
   else
@@ -1129,10 +1257,8 @@ cmd_launch() {
   load_worker
   CLEANUP_AGENT=$AGENT
 
-  # Pin the conductor only after recording space, conductor and session in workers.json.
-  if [ "$first_launch" = 1 ]; then
-    h label --json "$CONDUCTOR" herdr.pinned=1
-  fi
+  # Ensure the recorded conductor (if still live) carries herdr.pinned=1; a failed pin never fails launch.
+  ensure_conductor_pinned
 
   h run --bg --json --no-parent --no-notify \
     --name "$AGENT" \
@@ -1244,9 +1370,16 @@ live_json() {  # LIVE: what hc and the process table say now about the current w
 cmd_status() {
   require --run "$RUN"
   setup_run
-  local ids id items=() sp sp_new sp_label sp_named
+  local snap ids id items=() sp sp_new sp_label sp_named
   ANY_PRESENT=0
-  if [ -n "$ID" ]; then load_worker; ids=$ID; else ids=$(reg_read | jq -r '.workers[].id'); fi
+  if [ -n "$ID" ]; then
+    load_worker
+    ids=$ID
+  else
+    snap=$(reg_read)
+    check_reg_json "$snap"
+    ids=$(jq -r '.workers[].id' <<< "$snap")
+  fi
   for id in $ids; do
     ID=$id
     load_worker
@@ -1254,10 +1387,12 @@ cmd_status() {
     items+=("$(public | jq -c --argjson l "$LIVE" '. + {live: $l}')")
   done
   if [ "$ANY_PRESENT" = 1 ]; then
-    sp=$(reg_read | jq -r '.space // empty')
-    sp_new=$(reg_read | jq -r '.space_new')
-    sp_label=$(reg_read | jq -r '.space_label // empty')
-    sp_named=$(reg_read | jq -r '.space_named')
+    snap=$(reg_read)
+    check_reg_json "$snap"
+    sp=$(jq -r '.space // empty' <<< "$snap")
+    sp_new=$(jq -r '.space_new' <<< "$snap")
+    sp_label=$(jq -r '.space_label // empty' <<< "$snap")
+    sp_named=$(jq -r '.space_named' <<< "$snap")
     if [ "$sp_new" = true ] && [ "$sp_named" = false ] && [ -n "$sp" ] && [ -n "$sp_label" ]; then
       if rename_space "$sp" "$sp_label"; then
         reg_apply '.space_named = true'
@@ -1266,7 +1401,7 @@ cmd_status() {
   fi
   # The registry grows with the run, so jq reads it from a file rather than an argument (MAX_ARG_STRLEN).
   emit 0 "$(printf '%s\n' "${items[@]}" | jq -cs --slurpfile reg <(reg_read) \
-    '$reg[0] as $r | {run: $r.run, session: $r.session, space: $r.space, conductor: $r.conductor}
+    '$reg[0] as $r | {run: $r.run, session: $r.session, space: $r.space, conductor: $r.conductor, pinned: ($r.pinned // false)}
      + (if $r.space_new then {space_new: true, space_label: $r.space_label, space_named: $r.space_named} else {} end)
      + {workers: map(select(. != null))}')"
 }
@@ -1374,7 +1509,7 @@ rm_pane() {  # 0 on success/absent/unowned, 1 on hc error or timeout (PANE_ERR s
 }
 
 close_one() {  # stop and close the current worker; sets CLOSE_RESULT and CLOSE_ERR (never aborts close --all)
-  local worker=not_running scope="" note=null was_live=0 already=false pane_closed=false i rc=0
+  local worker=not_running scope="" note=null was_live=0 already=false pane_closed=false kill_kind="" i rc=0
   PANE_KILLED=false PANE_REMOVED=false PANE_ERR="" CLOSE_ERR=""
   if [ "$(wf state)" = closed ]; then
     already=true
@@ -1397,18 +1532,23 @@ close_one() {  # stop and close the current worker; sets CLOSE_RESULT and CLOSE_
     group_ours "$PG" "$LS" && was_live=1
 
     kill_pane || CLOSE_ERR=$PANE_ERR
+    kill_kind=$TERM_KIND
 
     # The supervisor may have recorded the group just now. The killed terminal stops the worker
     # through it; stop_group checks the group and finishes the stop if needed.
     [ -n "$PG" ] || group_of_worker
     stop_group "$PG" "$LS"
 
-    # Sweep detached processes carrying this worker terminal's HC_SCOPE (own uid only).
-    scope=$(wf hc_scope)
-    if [ -z "$scope" ] && read_started; then
-      scope=$(jq -r '.hc_scope // empty' <<< "$STARTED")
+    # Sweep detached processes only when hc confirmed the terminal is ours (and stopped) or
+    # authoritatively absent. Skip the sweep on foreign terminals or hc lookup/kill errors.
+    SCOPE_STOPPED=not_running
+    if [ -z "$CLOSE_ERR" ] && { [ "$kill_kind" = ours ] || [ "$kill_kind" = absent ]; }; then
+      scope=$(wf hc_scope)
+      if [ -z "$scope" ] && read_started; then
+        scope=$(jq -r '.hc_scope // empty' <<< "$STARTED")
+      fi
+      stop_scope "$scope"
     fi
-    stop_scope "$scope"
 
     worker=$STOPPED
     if [ "$SCOPE_STOPPED" = survived ] || [ "$worker" = survived ]; then
@@ -1460,8 +1600,10 @@ cmd_close() {
     emit 0 "$CLOSE_RESULT"
   fi
   [ -z "$ID" ] || fail 64 usage "close takes --id or --all, not both"
-  local items=() id failed=0 survived=0 other_err=0 result code msg
-  for id in $(reg_read | jq -r '.workers[].id'); do
+  local snap items=() id failed=0 survived=0 other_err=0 result code msg
+  snap=$(reg_read)
+  check_reg_json "$snap"
+  for id in $(jq -r '.workers[].id' <<< "$snap"); do
     ID=$id
     load_worker
     close_one

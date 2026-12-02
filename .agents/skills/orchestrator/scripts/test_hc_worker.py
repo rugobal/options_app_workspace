@@ -602,18 +602,19 @@ class HcWorkerTest(unittest.TestCase):
         self.assertEqual(res['shown']['state'], 'blocked')
 
         # Freeze the runner so it stays live but cannot apply the next mark.
-        self.addCleanup(
-            lambda: os.kill(runner_pid, signal.SIGCONT)
-            if runner_start and proc_start(runner_pid) == runner_start else None
-        )
-        os.kill(runner_pid, signal.SIGSTOP)
+        def sig_runner(sig):
+            if runner_start and proc_start(runner_pid) == runner_start:
+                os.kill(runner_pid, sig)
+
+        self.addCleanup(sig_runner, signal.SIGCONT)
+        sig_runner(signal.SIGSTOP)
         try:
             rc, err = self.run_script(
                 'state', '--run', str(run_dir), '--id', 'SN1-1', '--state', 'working', '--message', 'checking',
                 conductor=cond,
             )
         finally:
-            os.kill(runner_pid, signal.SIGCONT)
+            sig_runner(signal.SIGCONT)
 
         self.assertEqual(rc, 1)
         self.assertEqual(err['error']['code'], 'state_not_shown')
@@ -637,7 +638,13 @@ class HcWorkerTest(unittest.TestCase):
         reg = json.loads((run_dir / 'workers.json').read_text())
         self.assertEqual(reg['session'], self.session)
 
-        other_env = {'HC_SESSION': f'{self.session}-other'}
+        reject_hc = self.make_hc_wrapper(
+            run_dir,
+            'reject-hc',
+            'printf \'%s\\n\' \'{"error":{"kind":"unexpected","message":"hc must not be called"}}\' >&2\n'
+            'exit 99\n',
+        )
+        other_env = {'HC_SESSION': f'{self.session}-other', **reject_hc}
         for argv in (
             ('status', '--run', str(run_dir)),
             ('close', '--run', str(run_dir), '--id', 'SE1-1'),
@@ -784,6 +791,165 @@ class HcWorkerTest(unittest.TestCase):
         self.assertNotIn(pl2['token'], err_text)
         self.assertEqual(pl2['state'], 'closed')
         self.assertEqual(self.hc('get', '--json', pl2['agent_name'], check=False).returncode, 3)
+
+    def test_14_case_insensitive_duplicate_id_refused(self):
+        cond = self.start_fake_terminal('cond-dup', {'herdr.space': 'sp-dup'})
+        run_dir = self.make_run('caseid')
+        cmd = self.write_cmd(run_dir, 'w', 'sleep 60\n')
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+
+        rc1, w1 = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'T1-1', '--label', 'T1 upper',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc1, 0)
+
+        rc2, err = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 't1-1', '--label', 'T1 lower',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc2, 64)
+        self.assertEqual(err['error']['code'], 'duplicate_id')
+
+        # First worker is completely untouched.
+        t1 = self.hc_json('get', '--json', w1['pane_id'])
+        self.assertEqual(t1['state'], 'live')
+        self.assertEqual(t1['pid'], w1['terminal_pid'])
+        reg = json.loads((run_dir / 'workers.json').read_text())
+        self.assertEqual([w['id'] for w in reg['workers']], ['T1-1'])
+
+    def test_15_cleanup_lookup_error_leaves_closing_and_skips_sweep(self):
+        cond = self.start_fake_terminal('cond-lke', {'herdr.space': 'sp-lke'})
+        run_dir = self.make_run('lookuperr')
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+        cmd = self.write_cmd(run_dir, 'w', 'sleep 60\n')
+
+        # Case A: partial launch where cleanup's hc get fails with a non-not_found error.
+        wrap_launch_lke = self.make_hc_wrapper(
+            run_dir,
+            'launch-lke',
+            f'if [ "${{1:-}}" = run ]; then\n'
+            '  "$REAL_HC" "$@" > /dev/null 2>&1 || true\n'
+            '  printf \'%s\\n\' \'{"error":{"kind":"registry_save","message":"simulated save failure"}}\' >&2\n'
+            '  exit 1\n'
+            'fi\n'
+            f'if [ "${{1:-}}" = get ] && [ "${{3:-}}" != {cond!r} ]; then\n'
+            '  printf \'%s\\n\' \'{"error":{"kind":"io","message":"injected lookup error"}}\' >&2\n'
+            '  exit 8\n'
+            'fi\n'
+            'exec "$REAL_HC" "$@"\n',
+        )
+        rc, err = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'CL1-1', '--label', 'CL1 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+            env_extra=wrap_launch_lke,
+        )
+        self.assertEqual(rc, 1)
+        reg = json.loads((run_dir / 'workers.json').read_text())
+        w1 = reg['workers'][0]
+        self.assertEqual(w1['state'], 'closing')
+        self.assertEqual(self.hc_json('get', '--json', w1['agent_name'])['state'], 'live')
+
+        # Retrying close with real hc cleans up the terminal and closes CL1-1.
+        rc_c1, cl1 = self.run_script('close', '--run', str(run_dir), '--id', 'CL1-1', conductor=cond)
+        self.assertEqual(rc_c1, 0)
+        self.assertEqual(cl1['state'], 'closed')
+        self.assertIs(cl1['pane_closed'], True)
+        self.assertEqual(self.hc('get', '--json', w1['agent_name'], check=False).returncode, 3)
+
+        # Case B: close on a live worker with detached child when hc get fails with a lookup error.
+        det_file = run_dir / 'det-lke.pid'
+        cmd_det = self.write_cmd(
+            run_dir,
+            'wdet',
+            f'setsid bash -c \'echo $$ > "{det_file}"; exec sleep 120\' </dev/null >/dev/null 2>&1 &\nsleep 120\n',
+        )
+        rc2, w2 = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'CL2-1', '--label', 'CL2 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd_det),
+            conductor=cond,
+        )
+        self.assertEqual(rc2, 0)
+        pane2 = w2['pane_id']
+
+        deadline = time.monotonic() + 5.0
+        while not (det_file.exists() and det_file.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(det_file.exists() and det_file.read_text().strip())
+        det_pid = int(det_file.read_text().strip())
+        det_start = proc_start(det_pid)
+        self.addCleanup(
+            lambda: os.kill(det_pid, 9) if det_start and proc_start(det_pid) == det_start and proc_alive(det_pid) else None
+        )
+
+        wrap_get_fail = self.make_hc_wrapper(
+            run_dir,
+            'getfail',
+            f'if [ "${{1:-}}" = get ] && [ "${{3:-}}" = {pane2!r} ]; then\n'
+            '  printf \'%s\\n\' \'{"error":{"kind":"io","message":"injected get error"}}\' >&2\n'
+            '  exit 8\n'
+            'fi\n'
+            'exec "$REAL_HC" "$@"\n',
+        )
+        rc_fail, cl_fail = self.run_script(
+            'close', '--run', str(run_dir), '--id', 'CL2-1', conductor=cond, env_extra=wrap_get_fail,
+        )
+        self.assertEqual(rc_fail, 1)
+        self.assertEqual(cl_fail['state'], 'closing')
+        self.assertEqual(cl_fail['error']['detail']['exit_code'], 8)
+        # Terminal and detached child stay untouched because ownership could not be verified.
+        self.assertEqual(self.hc_json('get', '--json', pane2)['state'], 'live')
+        self.assertTrue(proc_alive(det_pid))
+
+        # Retrying close with real hc stops the detached child, removes the terminal, and closes CL2-1.
+        rc_ok, cl_ok = self.run_script('close', '--run', str(run_dir), '--id', 'CL2-1', conductor=cond)
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(cl_ok['state'], 'closed')
+        self.assertIs(cl_ok['pane_closed'], True)
+        self.assertFalse(proc_alive(det_pid))
+        self.assertEqual(self.hc('get', '--json', pane2, check=False).returncode, 3)
+
+    def test_16_pin_failure_does_not_fail_launch_and_retries(self):
+        cond = self.start_fake_terminal('cond-pin', {'herdr.space': 'sp-pin'})
+        run_dir = self.make_run('pinretry')
+        cmd = self.write_cmd(run_dir, 'w', 'sleep 60\n')
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+
+        wrap_pin_fail = self.make_hc_wrapper(
+            run_dir,
+            'pinfail',
+            'if [ "${1:-}" = label ]; then\n'
+            '  printf \'%s\\n\' \'{"error":{"kind":"transient","message":"injected label error"}}\' >&2\n'
+            '  exit 7\n'
+            'fi\n'
+            'exec "$REAL_HC" "$@"\n',
+        )
+        rc1, w1 = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'P1-1', '--label', 'P1 first',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+            env_extra=wrap_pin_fail,
+        )
+        self.assertEqual(rc1, 0)
+        self.assertEqual(w1['state'], 'running')
+        reg1 = json.loads((run_dir / 'workers.json').read_text())
+        self.assertIs(reg1['pinned'], False)
+        self.assertNotIn('herdr.pinned', self.hc_json('get', '--json', cond)['labels'])
+
+        # Next launch retries pinning the recorded conductor and marks pinned true.
+        rc2, w2 = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'P1-2', '--label', 'P1 second',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(w2['state'], 'running')
+        reg2 = json.loads((run_dir / 'workers.json').read_text())
+        self.assertIs(reg2['pinned'], True)
+        self.assertEqual(self.hc_json('get', '--json', cond)['labels'].get('herdr.pinned'), '1')
 
 
 if __name__ == '__main__':
