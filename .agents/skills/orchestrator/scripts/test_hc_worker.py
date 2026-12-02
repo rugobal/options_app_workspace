@@ -25,7 +25,13 @@ SCRIPT = Path(__file__).with_name('hc-worker.sh')
 
 # A fake interactive agent: it reports OSC 7501 states and reacts to the lines typed into it.
 FAKE_AGENT = r'''#!/usr/bin/env bash
-st() { local seq="state=$1"; [ -z "${2:-}" ] || seq+=":kind=$2"; printf '\033]7501;%s:app=fake\033\\' "$seq"; }
+st() {
+  local seq="state=$1"
+  [ -z "${2:-}" ] || seq+=":kind=$2"
+  # FAKE_MSG: a diagnostic that echoes the agent's key, as its status message
+  [ -z "${FAKE_MSG:-}" ] || seq+=":msg=$(printf 'diag %s' "${FAKE_API_KEY:-}" | base64 -w0)"
+  printf '\033]7501;%s:app=fake\033\\' "$seq"
+}
 dir=${FAKE_DIR:?}
 printf '%s\n' "$0" "$@" > "$dir/argv"
 printf 'var=%s\nhc_terminal_id=%s\nhc_scope=%s\nhc_session=%s\nhc_terminal_socket=%s\nhc_socket=%s\n' "${FAKE_VAR:-unset}" "${HC_TERMINAL_ID:-unset}" "${HC_SCOPE:-unset}" \
@@ -46,7 +52,7 @@ case ${FAKE_SESSION:-} in
 esac
 case ${FAKE_START:-idle} in
   idle) st idle ;;
-  blocked) echo "Do you trust this folder? y/n"; [ -z "${FAKE_VAR:-}" ] || echo "key in use: $FAKE_VAR"; st blocked permission ;;
+  blocked) echo "Do you trust this folder? y/n"; [ -z "${FAKE_API_KEY:-}" ] || echo "key in use: $FAKE_API_KEY"; [ -z "${FAKE_MODE:-}" ] || echo "mode: $FAKE_MODE"; st blocked permission ;;
   codex_transcript)   # a finished turn: a numbered line and the word Enter, with the composer beneath
     printf '› 1. Which key confirms?\n\n• Press Enter.\n\n›\n\n  ? for shortcuts\n'; st idle ;;
   silent) ;;
@@ -1070,6 +1076,10 @@ class HcWorkerTest(unittest.TestCase):
         launcher = run_dir / 'out' / 'B1-1.launch.sh'
         self.assertEqual(term['argv'], ['bash', str(launcher.resolve())])
         self.assertEqual(launcher.stat().st_mode & 0o077, 0)
+        # No --env name here is a secret name: the redaction data is the empty list.
+        secrets = run_dir / 'out' / 'B1-1.secrets.json'
+        self.assertEqual(json.loads(secrets.read_text()), [])
+        self.assertEqual(secrets.stat().st_mode & 0o077, 0)
 
         # The agent got the variable as given, lost HC_TERMINAL_ID, kept HC_SCOPE, and got the args
         # file's lines as argv: one line one argument, empty lines skipped, nothing expanded.
@@ -1104,7 +1114,7 @@ class HcWorkerTest(unittest.TestCase):
         self.assertNotIn('topsecretvalue', json.dumps(bad))
 
         # hc's own variables can't be set: the scope is how close finds what an agent detached.
-        for key in ('HC_SCOPE', 'HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_SOCKET'):
+        for key in ('HC_SCOPE', 'HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_SOCKET', 'HC_SESSION'):
             rc, res = self.run_script(
                 'start', '--run', str(run_dir), '--id', 'B1-2', '--label', 'x', '--cwd', str(run_dir), '--kind', 'claude',
                 '--args-file', str(run_dir / 'B1-1.args'), '--report', str(report), '--env', f'{key}=shared', conductor=cond)
@@ -1122,15 +1132,49 @@ class HcWorkerTest(unittest.TestCase):
     def test_18_start_at_dialog_keys_then_ready(self):
         cond = self.start_fake_terminal('cond-b18')
         run_dir = self.make_run('bdialog')
+        long_key, short_key = 'sk-secret-0123456789', 'Zq7x'
         rc, data, _, _ = self.start_agent(run_dir, cond, 'B2-1', fake_start='blocked',
-                                          extra=('--env', 'FAKE_VAR=sk-secret-0123456789'))
+                                          extra=('--env', f'FAKE_API_KEY={long_key}', '--env', 'FAKE_MSG=1'))
         self.assertEqual(rc, 5, data)
         self.assertEqual(data['state'], 'blocked')
         self.assertEqual(data['agent_status'], 'blocked')
         self.assertIn('Do you trust this folder?', data['screen'])
-        # The agent printed an --env value on its screen: the result carries it redacted.
+        # The agent printed its secret on its screen: the result carries it redacted.
         self.assertIn('key in use: <redacted>', data['screen'])
-        self.assertNotIn('sk-secret-0123456789', json.dumps(data))
+        self.assertNotIn(long_key, json.dumps(data))
+        secrets = run_dir / 'out' / 'B2-1.secrets.json'
+        self.assertEqual(json.loads(secrets.read_text()), [long_key])
+        self.assertEqual(secrets.stat().st_mode & 0o077, 0)
+
+        # A second worker with another secret, 4 characters long, and a 4-character plain value:
+        # a secret name decides, not the length.
+        rc, d2, _, _ = self.start_agent(
+            run_dir, cond, 'B2-2', fake_start='blocked',
+            extra=('--env', f'FAKE_API_KEY={short_key}', '--env', 'FAKE_MODE=abcd', '--env', 'FAKE_MSG=1'))
+        self.assertEqual(rc, 5, d2)
+        self.assertIn('key in use: <redacted>', d2['screen'])
+        self.assertIn('mode: abcd', d2['screen'])
+        self.assertNotIn(short_key, d2['screen'])
+
+        # status over all workers: each worker's own secret is redacted from its status message,
+        # and hc's state, kind and app stay as hc reports them.
+        rc, st = self.run_script('status', '--run', str(run_dir), conductor=cond)
+        self.assertEqual(rc, 0, st)
+        self.assertNotIn(long_key, json.dumps(st))
+        for w in st['workers']:
+            status = w['live']['status']
+            self.assertEqual((status['state'], status['kind'], status['app']), ('blocked', 'permission', 'fake'), w)
+            self.assertEqual(status['msg'], 'diag <redacted>', w)
+
+        # Without its redaction data a worker's screens and free text are withheld whole.
+        (run_dir / 'out' / 'B2-2.secrets.json').unlink()
+        rc, st2 = self.run_script('status', '--run', str(run_dir), '--id', 'B2-2', conductor=cond)
+        self.assertEqual(rc, 0, st2)
+        self.assertEqual(st2['workers'][0]['live']['status']['msg'], '<withheld: redaction data missing>')
+        self.assertEqual(st2['workers'][0]['live']['status']['state'], 'blocked')
+        rc, r2 = self.run_script('ready', '--run', str(run_dir), '--id', 'B2-2', conductor=cond)
+        self.assertEqual(rc, 5, r2)
+        self.assertEqual(r2['screen'], '<withheld: redaction data missing>')
 
         rc, bad = self.run_script('keys', '--run', str(run_dir), '--id', 'B2-1', '--keys', 'bogus', conductor=cond)
         self.assertEqual(rc, 64)
@@ -1194,6 +1238,15 @@ class HcWorkerTest(unittest.TestCase):
         self.assertIs(p1['report_ready'], True)
         self.assertEqual(p1['agent_status'], 'done')
         self.assertTrue(report.read_text().startswith('report'))
+
+        # A prompt that fails before any send says so, whatever the last turn held.
+        empty = run_dir / 'empty.prompt'
+        empty.write_text('')
+        for text_file in (empty, run_dir / 'no-such.prompt'):
+            rc, e = self.run_script('prompt', '--run', str(run_dir), '--id', 'B4-1', '--text-file', str(text_file), conductor=cond)
+            self.assertEqual((rc, e['error']['code']), (64, 'usage'), e)
+            self.assertIs(e['delivered'], False)
+            self.assertIs(e['report_ready'], False)
 
         # A second prompt reaches an agent that reports done.
         rc, p2 = self.prompt(run_dir, cond, 'B4-1', 'work')
@@ -1365,6 +1418,8 @@ class HcWorkerTest(unittest.TestCase):
         rc, p = self.prompt(run_dir, cond, 'B8-1', 'work')
         self.assertEqual(rc, 64)
         self.assertEqual(p['error']['code'], 'closed')
+        self.assertIs(p['delivered'], False)
+        self.assertIs(p['report_ready'], False)
 
 
 if __name__ == '__main__':

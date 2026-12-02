@@ -47,17 +47,22 @@
 #   out/<id>.launch.sh (mode 600: it can hold secrets), which exports each --env item, unsets
 #   HC_TERMINAL_ID, HC_TERMINAL_SOCKET and HC_SOCKET, and execs the kind's program (claude, codex,
 #   pi or agy, found on the PATH the --env items leave) with the args file as argv.
-#   The guard: the launcher also exports HC_SESSION=orch-worker-guard, unless --env gives
-#   HC_SESSION, so a bare hc run by the worker reaches a throwaway core, never the conductor's. That
-#   core may start if a worker runs hc; the conductor stops it at the end of the run, under that
-#   session. --env may not set HC_SCOPE, HC_TERMINAL_ID, HC_TERMINAL_SOCKET or HC_SOCKET (64
-#   env_reserved, nothing reserved): close finds what the agent detached by hc's own HC_SCOPE. An args file holds one argument per line, passed
+#   The guard: the launcher also exports HC_SESSION=orch-worker-guard, so a bare hc run by the
+#   worker reaches a throwaway core, never the conductor's. That core may start if a worker runs
+#   hc; the conductor stops it at the end of the run, under that session. --env may not set
+#   HC_SESSION, HC_SCOPE, HC_TERMINAL_ID, HC_TERMINAL_SOCKET or HC_SOCKET (64 env_reserved, nothing
+#   reserved): close finds what the agent detached by hc's own HC_SCOPE. An args file holds one argument per line, passed
 #   as is: each line is exactly the characters the agent receives (no shell quoting or expansion;
 #   quotes stay); empty lines are skipped. Codex gets --no-daemon first, so its commands run inside
-#   hc. --env values never go on hc's command line or into this script's JSON: a usage error names
-#   an item by its key only, and every screen and status text in a result has each value of 6
-#   characters or more replaced with <redacted> (read back from the launcher). --env KEY=VALUE and
-#   --env=KEY=VALUE both work. start creates the report's folder.
+#   hc. --env values never go on hc's command line, and a usage error names an item by its key
+#   only. --env KEY=VALUE and --env=KEY=VALUE both work. start creates the report's folder.
+#   Secrets: pass a secret only under a name that holds KEY, TOKEN, SECRET, PASS, AUTH, CREDENTIAL
+#   or COOKIE (any case: OPENROUTER_API_KEY, GH_TOKEN). start writes those values to
+#   out/<id>.secrets.json (mode 600, a JSON array of strings), and every screen and free-text status
+#   field (msg, title) in a result has each one replaced with <redacted>, whatever its length.
+#   Other --env values are not secret and are shown. If that file is missing or is not a JSON array
+#   of strings, those texts are replaced whole with "<withheld: redaction data missing>". hc's
+#   state, kind and app are never changed.
 #   Ready comes from the agent's own status (hc get), in start and in ready: idle or done is ready
 #   (0); blocked is a dialog (5, with the bottom 40 rows of the screen); no such report in time is 3.
 #   A blocked agent gets 3 s to change first, once a call, since keys may just have answered it.
@@ -72,7 +77,7 @@
 #   an agent that is blocked (5), or working, in error or silent (3); for Codex a dialog on screen
 #   is 5. hc's own refusals count the same: blocked (exit 9) is 5, a status mismatch (exit 10) is 3.
 #   All of these say delivered false and report_ready false, as does a prompt to an agent that is
-#   gone (4). A refused prompt opens no turn, and wait refuses until one is delivered (ready, then
+#   gone (4) and every prompt error before the send (a usage error, a closed worker). A refused prompt opens no turn, and wait refuses until one is delivered (ready, then
 #   the same prompt again).
 #   One open turn at a time: a delivered turn stays open until wait resolves it (0, 6 or 4), also
 #   after a prompt or wait that ended in 3 or 5 with delivered true. Until then prompt is 64
@@ -180,8 +185,9 @@
 # - Mode B: a footer that matches BG_TASK_RE while nothing runs holds a report-less turn open until
 #   --timeout (3), never to a wrong 0. Only Antigravity's wording has been seen; an agent that words
 #   its background tasks another way gets the plain grace.
-# - Mode B: out/<id>.launch.sh keeps the --env values on disk (mode 600) after close. A value under
-#   6 characters, or one the screen wraps or cuts, is not redacted.
+# - Mode B: out/<id>.launch.sh and out/<id>.secrets.json keep the --env values on disk (mode 600)
+#   after close. A secret the screen wraps or cuts across rows is not redacted, nor is one passed
+#   under a name without a secret word.
 # - Mode B: the Codex rollout fallback searches the conductor's CODEX_HOME. A Codex worker started
 #   with its own CODEX_HOME (--env) is not found there, and another Codex worker's rollout in the
 #   same checkout can be taken for its own.
@@ -271,6 +277,10 @@ fail() {  # fail EXIT CODE MESSAGE [DETAIL_JSON]
     exit "$st"
   fi
   [ ! -s "$FAILF" ] || read -r st json < "$FAILF"
+  # A prompt that fails before its send says so: nothing was delivered, whatever the registry holds.
+  if [ "${SUB:-}" = prompt ] && [ "${PROMPT_SENT:-0}" = 0 ]; then
+    json=$(jq -c '. + {delivered: false, report_ready: false}' <<< "$json" 2> /dev/null) || json=$(error_json internal "error object is not JSON")
+  fi
   ! declare -F cleanup_after_failure > /dev/null || cleanup_after_failure "$(jq -r '.error.message' <<< "$json")"
   EMITTED=1
   printf '%s\n' "$json"
@@ -1475,41 +1485,33 @@ report_fresh() {  # the report is a non-empty regular file written during the cu
   [ "$(wf turn)" -gt 0 ] && [ -f "$f" ] && [ -s "$f" ] && [ "$(report_sig)" != "$(wf report_snapshot)" ]
 }
 
-# --env values never leave in a result: every screen and status text has each one replaced with
-# <redacted>. They are read back from the launcher's export lines, which this script wrote with %q,
-# one word each, between its two marker lines. Values under 6 characters stay (a "1" would blank the
-# option numbers of every dialog).
-ENV_VALS=""
-env_vals() {  # ENV_VALS: the worker's --env values as a JSON array, longest first
-  local f line
-  [ -z "$ENV_VALS" ] || return 0
-  ENV_VALS='[]'
-  f=$(wf launcher)
-  [ -n "$f" ] && [ -r "$f" ] || return 0
-  ENV_VALS=$(
-    trap - ERR
-    set +e
-    sed -n '/^# --env begin$/,/^# --env end$/p' "$f" | while IFS= read -r line; do
-      case $line in
-        'export '[A-Za-z_]*=*)
-          line=${line#export }
-          (eval "v=${line#*=}" 2> /dev/null && printf '%s' "$v" | base64 -w0; echo) ;;
-      esac
-    done | jq -Rnc '[inputs | select(length > 0) | @base64d | select(length >= 6)] | unique | sort_by(-length)' 2> /dev/null
-  ) || ENV_VALS='[]'
-  [ -n "$ENV_VALS" ] || ENV_VALS='[]'
+# Secrets never leave in a result. An --env item is secret when its name holds KEY, TOKEN, SECRET,
+# PASS, AUTH, CREDENTIAL or COOKIE (any case); start writes those values, as data, to
+# out/<id>.secrets.json. Every screen and free-text status field of a result has each one replaced
+# with <redacted>. jq reads the file itself, per worker and per call. Without a valid file (a JSON
+# array of strings) the whole text is withheld.
+SECRET_NAME_RE='KEY|TOKEN|SECRET|PASS|AUTH|CREDENTIAL|COOKIE'
+SEC_ARGS=()
+sec_args() {  # SEC_ARGS: jq options giving $sec, the current worker's secrets file slurped, or [null] without a valid one
+  local f
+  f=$(wf secrets)
+  if [ -n "$f" ] && [ -f "$f" ] && jq -e 'type == "array" and all(.[]; type == "string")' "$f" > /dev/null 2>&1; then
+    SEC_ARGS=(--slurpfile sec "$f")
+  else
+    SEC_ARGS=(--argjson sec '[null]')
+  fi
 }
-RED_JQ='def red($vals): reduce $vals[] as $v (.; split($v) | join("<redacted>"));'
-
+RED_JQ='def red: if $sec[0] == null then "<withheld: redaction data missing>"
+  else reduce ($sec[0] | map(select(length > 0)) | unique | sort_by(-length))[] as $v (.; split($v) | join("<redacted>")) end;'
 b_json() {  # b_json [SCREEN] [false]: a mode B worker's state as a result; false: this prompt never reached the send
-  env_vals
-  jq -c --arg st "${AGENT_STATUS:-unknown}" --arg sc "${1:-}" --arg d "${2:-}" --argjson vals "$ENV_VALS" \
+  sec_args
+  jq -c --arg st "${AGENT_STATUS:-unknown}" --arg sc "${1:-}" --arg d "${2:-}" "${SEC_ARGS[@]}" \
     "$RED_JQ"'
     {id, agent_name, agent_status: $st, state, turn, delivered: (if $d == "false" then false else .delivered end),
       report_turn, report,
       report_ready: ($d != "false" and .turn > 0 and .report_turn == .turn and .delivered != false), session_id}
      + (if .session_ambiguous then {session_ambiguous: true} else {} end)
-     + (if $sc == "" then {} else {screen: ($sc | red($vals))} end)' <<< "$W"
+     + (if $sc == "" then {} else {screen: ($sc | red)} end)' <<< "$W"
 }
 emit_b() { emit "$1" "$(b_json "${2:-}" "${3:-}")"; }   # emit_b EXIT [SCREEN] [false]
 gone_b() { transition gone '{}'; AGENT_STATUS=gone; emit_b 4 "$(screen_tail)" "${1:-}"; }   # gone_b [false]
@@ -1752,18 +1754,16 @@ read_args() {  # one argument per line, passed as is; empty lines are skipped, a
   done < "$ARGS_FILE"
 }
 write_launcher() {  # out/<id>.launch.sh: the agent's environment and argv, so neither goes on hc's command line
-  local e prog=$KIND
-  rm -f "$LAUNCHER"
+  local e k prog=$KIND
+  rm -f "$LAUNCHER" "$SECRETS"
   (
     umask 077
     {
       printf '#!/usr/bin/env bash\n'
       printf '# Launcher of mode B worker %s, written by hc-worker.sh start. It can hold secrets (--env).\n' "$ID"
+      for e in "${ENVS[@]}"; do printf 'export %s=%q\n' "${e%%=*}" "${e#*=}"; done
       # The guard: a bare hc run by the worker reaches a throwaway core, never the conductor's.
       printf 'export HC_SESSION=orch-worker-guard\n'
-      printf '# --env begin\n'
-      for e in "${ENVS[@]}"; do printf 'export %s=%q\n' "${e%%=*}" "${e#*=}"; done
-      printf '# --env end\n'
       # The agent must not act as its own terminal towards hc; HC_SCOPE stays, close finds leftovers by it.
       printf 'unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SOCKET\n'
       # The program is found on the PATH set above. Codex runs its commands outside hc without --no-daemon.
@@ -1772,7 +1772,16 @@ write_launcher() {  # out/<id>.launch.sh: the agent's environment and argv, so n
       for e in "${NATIVE[@]}"; do printf ' %q' "$e"; done
       printf '\n'
     } > "$LAUNCHER"
+    # The secret values as data, for the redaction: a JSON array of strings. They go to jq on its
+    # input, never on a command line.
+    for e in "${ENVS[@]}"; do
+      k=${e%%=*}
+      [[ ${k^^} =~ $SECRET_NAME_RE ]] && [ -n "${e#*=}" ] || continue
+      printf '%s' "${e#*=}" | base64 -w0
+      echo
+    done | jq -Rnc '[inputs | select(length > 0) | @base64d]' > "$SECRETS.tmp" && mv -f "$SECRETS.tmp" "$SECRETS"
   )
+  jq -e 'type == "array"' "$SECRETS" > /dev/null 2>&1 || fail 1 internal "could not write $SECRETS"
 }
 
 cmd_start() {
@@ -1793,8 +1802,9 @@ cmd_start() {
     [[ $e == *=* ]] || fail 64 usage "--env takes KEY=VALUE (--env item $n has no =)"
     [[ $e =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || fail 64 usage "--env takes KEY=VALUE (--env item $n: bad key ${e%%=*})"
     case ${e%%=*} in
-      # hc's own: the scope is how close finds what the agent detached, and the rest say which core and terminal.
-      HC_SCOPE|HC_TERMINAL_ID|HC_TERMINAL_SOCKET|HC_SOCKET) fail 64 env_reserved "--env may not set ${e%%=*}: hc sets it" ;;
+      # hc's own: the scope is how close finds what the agent detached, and the rest say which core
+      # and terminal (HC_SESSION is the guard's).
+      HC_SCOPE|HC_TERMINAL_ID|HC_TERMINAL_SOCKET|HC_SOCKET|HC_SESSION) fail 64 env_reserved "--env may not set ${e%%=*}: hc sets it" ;;
     esac
   done
   CWD=$(cd "$CWD" && pwd -P)
@@ -1802,7 +1812,7 @@ cmd_start() {
   mkdir -p "$(dirname "$REPORT")" || fail 64 usage "cannot create the report's folder: $(dirname "$REPORT")"
   read_args
   mkdir -p "$OUT"
-  LAUNCHER=$OUT/$ID.launch.sh
+  LAUNCHER=$OUT/$ID.launch.sh SECRETS=$OUT/$ID.secrets.json
   AGENT=$(agent_name "$KIND")
   TAB="orch-$RUNTAG-$ID"
   local entry
@@ -1810,10 +1820,10 @@ cmd_start() {
   reserve_begin
   write_launcher
   entry=$(jq -cn --arg id "$ID" --arg label "$LABEL" --arg k "$KIND" --arg agent "$AGENT" --arg cwd "$CWD" \
-    --arg report "$REPORT" --arg launcher "$LAUNCHER" --arg sp "$SPACE" --arg tab "$TAB" \
+    --arg report "$REPORT" --arg launcher "$LAUNCHER" --arg secrets "$SECRETS" --arg sp "$SPACE" --arg tab "$TAB" \
     --arg t "$(now)" --argjson ms "$(now_ms)" \
     '{id: $id, label: $label, harness: $k, mode: "B", agent_name: $agent, checkout: $cwd, report: $report,
-      launcher: $launcher, session_id: null, space: $sp, tab_id: $tab, tab_named: false, pane_id: null,
+      launcher: $launcher, secrets: $secrets, session_id: null, space: $sp, tab_id: $tab, tab_named: false, pane_id: null,
       terminal_pid: null, hc_scope: null, state: "starting", turn: 0, hc_turn: null, delivered: null,
       report_turn: null, report_snapshot: null, prompted_at: null, prompted_ms: null, started_at: $t, started_ms: $ms}')
   reserve_commit "$entry"
@@ -1912,6 +1922,7 @@ cmd_prompt() {
     --argjson ht "$B_TURN" --arg s "$(report_sig)" --arg t "$(now)" --argjson ms "$(now_ms)"
   # hc holds a send while a person is mid-draft (up to about 90 s), then types it after the draft.
   # The call is never cut short: a send stopped half-way may still arrive.
+  PROMPT_SENT=1
   if hcall send --json "${cond[@]}" -- "$B_ADDR" "$(< "$TEXT_FILE")"; then
     ht=$(jq -r '.turn // empty' <<< "$HOUT" 2> /dev/null || true)
     [[ $ht =~ ^[0-9]+$ ]] || ht=$B_TURN
@@ -1968,11 +1979,14 @@ live_json() {  # LIVE: what hc and the process table say now about the current w
   fi
   if [ "$(wf mode)" = B ]; then
     report_fresh && fresh=true
-    env_vals
-    LIVE=$(jq -cn --argjson p "$present" --argjson t "$term" --argjson f "$fresh" --argjson vals "$ENV_VALS" \
+    # hc's status: state, kind and app are what the conductor acts on and stay as hc gives them;
+    # every other string in it (msg, title) is the agent's own text.
+    sec_args
+    LIVE=$(jq -cn --argjson p "$present" --argjson t "$term" --argjson f "$fresh" "${SEC_ARGS[@]}" \
       "$RED_JQ"'
       {pane_present: $p}
-      + (($t // {}) | if .status == null then . else .status |= with_entries(if (.value | type) == "string" then .value |= red($vals) else . end) end)
+      + (($t // {}) | if .status == null then . else .status |= with_entries(
+          if (.key | IN("state", "kind", "app")) or (.value | type) != "string" then . else .value |= red end) end)
       + {report_written_this_turn: $f}')
     return 0
   fi
