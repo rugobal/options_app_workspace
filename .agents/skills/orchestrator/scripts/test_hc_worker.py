@@ -36,7 +36,35 @@ dir=${FAKE_DIR:?}
 printf '%s\n' "$0" "$@" > "$dir/argv"
 printf 'var=%s\nhc_terminal_id=%s\nhc_scope=%s\nhc_session=%s\nhc_terminal_socket=%s\nhc_socket=%s\n' "${FAKE_VAR:-unset}" "${HC_TERMINAL_ID:-unset}" "${HC_SCOPE:-unset}" \
   "${HC_SESSION:-unset}" "${HC_TERMINAL_SOCKET:-unset}" "${HC_SOCKET:-unset}" > "$dir/env"
-echo "fake agent up"
+draw_mcp_header() {
+  [ -z "${FAKE_MCP_NOTE:-}" ] || echo "[hc] incomplete: older output may be missing"
+  echo "fake agent up"
+  [ -z "${FAKE_API_KEY:-}" ] || echo "key in use: $FAKE_API_KEY"
+}
+draw_mcp_list() {
+  printf '\033[H\033[2J'
+  draw_mcp_header
+  printf '\n/mcp\n\n🔌  MCP Tools\n\n'
+  if [ "$1" != no_tui ]; then
+    printf '  • codex_tui (environment local): connected (2 tools)\n'
+    printf '    • Auth: Unsupported\n'
+    printf '    • Tools: codex_tui_list, codex_tui_read\n'
+    printf '    • Resources: (none)\n'
+    printf '    • Resource templates: (none)\n\n'
+  fi
+  printf '  • tauri: disabled (0 tools)\n'
+  printf '    • Auth: Unsupported\n'
+  printf '    • Tools: (none)\n'
+  printf '    • Resources: (none)\n'
+  printf '    • Resource templates: (none)\n\n'
+  printf '›\n'
+  [ -z "${FAKE_MCP_NOTE:-}" ] || echo "[hc] only its screen: fake note"
+}
+if [ -n "${FAKE_MCP:-}" ]; then
+  stty -echo 2>/dev/null || true
+else
+  echo "fake agent up"
+fi
 midturn=0
 case ${FAKE_SESSION:-} in
   claude)   # what Claude Code keeps open: <tmp>/claude-<uid>/<cwd-slug>/<session-id>/tasks
@@ -51,7 +79,17 @@ case ${FAKE_SESSION:-} in
     exec 7< "$main" 8< "$sub" ;;
 esac
 case ${FAKE_START:-idle} in
-  idle) st idle ;;
+  idle)
+    if [ -n "${FAKE_MCP:-}" ]; then
+      printf '\033[H\033[2J'
+      draw_mcp_header
+      printf '\n›\n'
+      [ -z "${FAKE_MCP_NOTE:-}" ] || echo "[hc] only its screen: fake note"
+    fi
+    st idle ;;
+  codex_mcp_list)
+    draw_mcp_list ok
+    st idle ;;
   blocked) echo "Do you trust this folder? y/n"; [ -z "${FAKE_API_KEY:-}" ] || echo "key in use: $FAKE_API_KEY"; [ -z "${FAKE_MODE:-}" ] || echo "mode: $FAKE_MODE"; st blocked permission ;;
   codex_transcript)   # a finished turn: a numbered line and the word Enter, with the composer beneath
     printf '› 1. Which key confirms?\n\n• Press Enter.\n\n›\n\n  ? for shortcuts\n'; st idle ;;
@@ -59,7 +97,14 @@ case ${FAKE_START:-idle} in
   codex_dialog) printf '  Trust this folder?\n\n› 1. Trust and continue\n  2. Open restricted\n\n  Press enter to continue\n' ;;
 esac
 while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$dir/received"
   case $line in
+    "/mcp verbose")
+      case ${FAKE_MCP:-} in
+        ok) draw_mcp_list ok ;;
+        no_tui) draw_mcp_list no_tui ;;
+        open_turn) st working ;;
+      esac ;;
     y)
       if [ "$midturn" = 1 ]; then
         midturn=0; st working; sleep 0.3; echo "report after dialog" > "$FAKE_REPORT"; st done
@@ -250,15 +295,11 @@ class HcWorkerTest(unittest.TestCase):
         reg = json.loads((run_dir / 'workers.json').read_text())
         return next(w for w in reg['workers'] if w['id'] == wid)
 
-    def test_01_no_terminal_and_mcp_not_built(self):
+    def test_01_no_terminal(self):
         rc, data = self.run_script('status', '--run', str(self.tmp), conductor=None)
         self.assertEqual(rc, 2)
         self.assertEqual(data['error']['code'], 'not_in_hc')
         self.assertIn('dispatch with background Bash instead', data['error']['message'])
-
-        rc, data = self.run_script('mcp', '--run', str(self.tmp), conductor='t1')
-        self.assertEqual(rc, 64)
-        self.assertEqual(data['error']['code'], 'not_built')
 
     def test_02_first_launch_conductor_in_space(self):
         cond = self.start_fake_terminal('cond-sp', {'herdr.space': 'sp-alpha'})
@@ -1420,6 +1461,240 @@ class HcWorkerTest(unittest.TestCase):
         self.assertEqual(p['error']['code'], 'closed')
         self.assertIs(p['delivered'], False)
         self.assertIs(p['report_ready'], False)
+
+    def received_lines(self, fake_dir):
+        f = fake_dir / 'received'
+        if not f.exists():
+            return []
+        return [ln for ln in f.read_text().splitlines() if ln]
+
+    def test_25_mcp_ok_hc_notes_done_and_list_on_screen(self):
+        cond = self.start_fake_terminal('cond-m25')
+        run_dir = self.make_run('mcpok')
+        secret = 'sk-mcp-secret-9876'
+
+        # Fake Codex with [hc] note rows in its screen and a secret in --env.
+        rc, data, fake_dir, _ = self.start_agent(
+            run_dir, cond, 'M1-1', kind='codex',
+            extra=('--env', 'FAKE_MCP=ok', '--env', 'FAKE_MCP_NOTE=1', '--env', f'FAKE_API_KEY={secret}'),
+        )
+        self.assertEqual(rc, 0, data)
+        before_reg = self.worker(run_dir, 'M1-1')
+
+        rc, res = self.run_script('mcp', '--run', str(run_dir), '--id', 'M1-1', conductor=cond, timeout=30)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res['id'], 'M1-1')
+        self.assertEqual(res['agent_name'], before_reg['agent_name'])
+        self.assertEqual(res['state'], 'ready')
+        self.assertEqual(res['connected'], {'codex_tui': ['codex_tui_list', 'codex_tui_read']})
+        self.assertEqual(res['servers'], [
+            {
+                'name': 'codex_tui',
+                'environment': 'local',
+                'status': 'connected',
+                'tools': 2,
+                'tool_names': ['codex_tui_list', 'codex_tui_read'],
+            },
+            {
+                'name': 'tauri',
+                'environment': None,
+                'status': 'disabled',
+                'tools': 0,
+            },
+        ])
+        # Registry lifecycle state and entry are untouched.
+        self.assertEqual(self.worker(run_dir, 'M1-1'), before_reg)
+        self.assertEqual(self.received_lines(fake_dir), ['/mcp verbose'])
+
+        # Calling mcp again while a list is already on screen: 1 list_on_screen, sent false, nothing typed.
+        rc, dup = self.run_script('mcp', '--run', str(run_dir), '--id', 'M1-1', conductor=cond, timeout=30)
+        self.assertEqual(rc, 1, dup)
+        self.assertEqual(dup['error']['code'], 'mcp_unreadable')
+        detail = dup['error']['detail']
+        self.assertEqual(detail['reason'], 'list_on_screen')
+        self.assertIs(detail['sent'], False)
+        self.assertIn('key in use: <redacted>', detail['screen'])
+        self.assertNotIn(secret, json.dumps(dup))
+        self.assertEqual(self.received_lines(fake_dir), ['/mcp verbose'])
+        self.assertEqual(self.worker(run_dir, 'M1-1'), before_reg)
+
+        # A fresh Codex starting with a list already on screen: nothing typed at all.
+        rc, data2, fake_dir2, _ = self.start_agent(
+            run_dir, cond, 'M1-2', kind='codex', fake_start='codex_mcp_list',
+            extra=('--env', 'FAKE_MCP=ok'),
+        )
+        self.assertEqual(rc, 0, data2)
+        rc, pre = self.run_script('mcp', '--run', str(run_dir), '--id', 'M1-2', conductor=cond, timeout=30)
+        self.assertEqual(rc, 1, pre)
+        self.assertEqual(pre['error']['code'], 'mcp_unreadable')
+        self.assertEqual(pre['error']['detail']['reason'], 'list_on_screen')
+        self.assertIs(pre['error']['detail']['sent'], False)
+        self.assertEqual(self.received_lines(fake_dir2), [])
+
+        # On a done agent (after a completed turn), with hc read adding [hc] notes of its own.
+        rc, data3, fake_dir3, _ = self.start_agent(
+            run_dir, cond, 'M1-3', kind='codex', extra=('--env', 'FAKE_MCP=ok'),
+        )
+        self.assertEqual(rc, 0, data3)
+        rc, p1 = self.prompt(run_dir, cond, 'M1-3', 'work')
+        self.assertEqual(rc, 0, p1)
+        self.assertEqual(p1['agent_status'], 'done')
+        done_reg = self.worker(run_dir, 'M1-3')
+
+        wrap_notes = self.make_hc_wrapper(
+            run_dir,
+            'hcread-notes',
+            'if [ "${1:-}" = read ]; then\n'
+            '  out=$("$REAL_HC" "$@") || exit $?\n'
+            '  printf "[hc] incomplete: older output may be missing\\n%s\\n[hc] only its screen: alt screen\\n" "$out"\n'
+            '  exit 0\n'
+            'fi\n'
+            'exec "$REAL_HC" "$@"\n',
+        )
+        rc, res3 = self.run_script(
+            'mcp', '--run', str(run_dir), '--id', 'M1-3',
+            conductor=cond, timeout=30, env_extra=wrap_notes,
+        )
+        self.assertEqual(rc, 0, res3)
+        self.assertEqual(res3['state'], 'reported')
+        self.assertEqual(res3['connected'], {'codex_tui': ['codex_tui_list', 'codex_tui_read']})
+        self.assertEqual(self.worker(run_dir, 'M1-3'), done_reg)
+        self.assertEqual(self.received_lines(fake_dir3), ['work', '/mcp verbose'])
+
+    def test_26_mcp_no_codex_tui_and_turn_opened(self):
+        cond = self.start_fake_terminal('cond-m26')
+        run_dir = self.make_run('mcpfail')
+        secret = 'sk-notui-5544'
+
+        # No codex_tui connected -> 1 mcp_unreadable (no_codex_tui, sent true), screen redacted, state unchanged.
+        rc, data, _, _ = self.start_agent(
+            run_dir, cond, 'M2-1', kind='codex',
+            extra=('--env', 'FAKE_MCP=no_tui', '--env', f'FAKE_API_KEY={secret}'),
+        )
+        self.assertEqual(rc, 0, data)
+        before_reg = self.worker(run_dir, 'M2-1')
+
+        rc, res = self.run_script(
+            'mcp', '--run', str(run_dir), '--id', 'M2-1', '--timeout', '7000',
+            conductor=cond, timeout=30,
+        )
+        self.assertEqual(rc, 1, res)
+        self.assertEqual(res['error']['code'], 'mcp_unreadable')
+        detail = res['error']['detail']
+        self.assertEqual(detail['reason'], 'no_codex_tui')
+        self.assertIs(detail['sent'], True)
+        self.assertIn('key in use: <redacted>', detail['screen'])
+        self.assertNotIn(secret, json.dumps(res))
+        self.assertEqual(self.worker(run_dir, 'M2-1'), before_reg)
+
+        # Agent goes working after the send -> 1 mcp_turn_opened, registry unchanged.
+        rc, data2, _, _ = self.start_agent(
+            run_dir, cond, 'M2-2', kind='codex', extra=('--env', 'FAKE_MCP=open_turn'),
+        )
+        self.assertEqual(rc, 0, data2)
+        before_reg2 = self.worker(run_dir, 'M2-2')
+
+        rc, res2 = self.run_script('mcp', '--run', str(run_dir), '--id', 'M2-2', conductor=cond, timeout=30)
+        self.assertEqual(rc, 1, res2)
+        self.assertEqual(res2['error']['code'], 'mcp_turn_opened')
+        self.assertEqual(self.worker(run_dir, 'M2-2'), before_reg2)
+
+    def test_27_mcp_refuses_blocked_dialog_working_turn_open_and_short_timeout(self):
+        cond = self.start_fake_terminal('cond-m27')
+        run_dir = self.make_run('mcprefuse')
+        secret = 'sk-blk-3322'
+
+        # Status blocked -> 5, nothing typed, screen redacted, state unchanged.
+        rc, data, fake_dir1, _ = self.start_agent(
+            run_dir, cond, 'M3-1', kind='codex', fake_start='blocked',
+            extra=('--env', f'FAKE_API_KEY={secret}'),
+        )
+        self.assertEqual(rc, 5, data)
+        reg1 = self.worker(run_dir, 'M3-1')
+        rc, res1 = self.run_script('mcp', '--run', str(run_dir), '--id', 'M3-1', conductor=cond, timeout=30)
+        self.assertEqual(rc, 5, res1)
+        self.assertEqual(res1['agent_status'], 'blocked')
+        self.assertIn('Do you trust this folder?', res1['screen'])
+        self.assertIn('key in use: <redacted>', res1['screen'])
+        self.assertNotIn(secret, json.dumps(res1))
+        self.assertEqual(self.received_lines(fake_dir1), [])
+        self.assertEqual(self.worker(run_dir, 'M3-1'), reg1)
+
+        # Codex screen-only dialog (no status reported) -> 5, nothing typed, state unchanged.
+        rc, data2, fake_dir2, _ = self.start_agent(
+            run_dir, cond, 'M3-2', kind='codex', fake_start='codex_dialog',
+        )
+        self.assertEqual(rc, 5, data2)
+        reg2 = self.worker(run_dir, 'M3-2')
+        rc, res2 = self.run_script('mcp', '--run', str(run_dir), '--id', 'M3-2', conductor=cond, timeout=30)
+        self.assertEqual(rc, 5, res2)
+        self.assertEqual(res2['agent_status'], 'blocked')
+        self.assertIn('Trust this folder?', res2['screen'])
+        self.assertEqual(self.received_lines(fake_dir2), [])
+        self.assertEqual(self.worker(run_dir, 'M3-2'), reg2)
+
+        # Too little time for hc send's start check -> 3, nothing typed; then working -> 64 agent_working, nothing typed.
+        rc, data3, fake_dir3, _ = self.start_agent(
+            run_dir, cond, 'M3-3', kind='codex', extra=('--env', 'FAKE_MCP=ok'),
+        )
+        self.assertEqual(rc, 0, data3)
+        reg3 = self.worker(run_dir, 'M3-3')
+        rc, short = self.run_script(
+            'mcp', '--run', str(run_dir), '--id', 'M3-3', '--timeout', '2000',
+            conductor=cond, timeout=30,
+        )
+        self.assertEqual(rc, 3, short)
+        self.assertEqual(self.received_lines(fake_dir3), [])
+        self.assertEqual(self.worker(run_dir, 'M3-3'), reg3)
+
+        pane3 = reg3['pane_id']
+        self.hc('send', '--', pane3, 'hold')
+        for _ in range(50):
+            st = (self.hc_json('get', '--json', pane3).get('status') or {}).get('state')
+            if st == 'working':
+                break
+            time.sleep(0.1)
+        rc, wrk = self.run_script('mcp', '--run', str(run_dir), '--id', 'M3-3', conductor=cond, timeout=30)
+        self.assertEqual(rc, 64, wrk)
+        self.assertEqual(wrk['error']['code'], 'agent_working')
+        self.assertEqual(self.received_lines(fake_dir3), ['hold'])
+        self.assertEqual(self.worker(run_dir, 'M3-3'), reg3)
+
+        # Delivered turn open -> 64 turn_open, nothing typed, registry unchanged.
+        rc, data4, fake_dir4, _ = self.start_agent(
+            run_dir, cond, 'M3-4', kind='codex', extra=('--env', 'FAKE_MCP=ok'),
+        )
+        self.assertEqual(rc, 0, data4)
+        rc, held = self.prompt(run_dir, cond, 'M3-4', 'hold', '--timeout', '2000')
+        self.assertEqual(rc, 3, held)
+        self.assertIs(held['delivered'], True)
+        reg4 = self.worker(run_dir, 'M3-4')
+        rc, to = self.run_script('mcp', '--run', str(run_dir), '--id', 'M3-4', conductor=cond, timeout=30)
+        self.assertEqual(rc, 64, to)
+        self.assertEqual(to['error']['code'], 'turn_open')
+        self.assertEqual(self.received_lines(fake_dir4), ['hold'])
+        self.assertEqual(self.worker(run_dir, 'M3-4'), reg4)
+
+    def test_28_mcp_refuses_non_codex_workers(self):
+        cond = self.start_fake_terminal('cond-m28')
+        run_dir = self.make_run('mcpnoncodex')
+
+        rc, data, _, _ = self.start_agent(run_dir, cond, 'M4-1', kind='claude')
+        self.assertEqual(rc, 0, data)
+        rc, res = self.run_script('mcp', '--run', str(run_dir), '--id', 'M4-1', conductor=cond, timeout=30)
+        self.assertEqual(rc, 64, res)
+        self.assertEqual(res['error']['code'], 'usage')
+
+        cmd = self.write_cmd(run_dir, 'w', 'sleep 60\n')
+        rc, w = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'M4-2', '--label', 'M4 codex A',
+            '--cwd', str(run_dir), '--harness', 'codex', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc, 0, w)
+        rc, res2 = self.run_script('mcp', '--run', str(run_dir), '--id', 'M4-2', conductor=cond, timeout=30)
+        self.assertEqual(rc, 64, res2)
+        self.assertEqual(res2['error']['code'], 'usage')
 
 
 if __name__ == '__main__':
