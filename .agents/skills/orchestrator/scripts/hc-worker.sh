@@ -30,28 +30,31 @@
 # records whether the app window accepted the rename, and status retries unnamed tabs (and an
 # unnamed new space).
 #
-# launch (mode A) runs --cmd-file headless in its own session and process group (setsid), with
-#   HC_TERMINAL_ID unset (removing caller identity; see Known limits) and HC_SCOPE kept. stdout goes
-#   to out/<id>.log; stderr goes to out/<id>.err, or into the log for codex and plain. The terminal
-#   runs out/<id>.sh, which reports the tab's state itself via OSC 7501 (working with app and
-#   msg=<label> at start; done on exit 0 or error otherwise with msg="<label>: exit N" when the
-#   exit record lands; app word: claude/deepseek -> claude-code, codex -> codex, agy -> antigravity,
-#   plain -> omitted), shows the log (claude and deepseek through stream.jq) with OSC sequences
-#   stripped from what is forwarded to the terminal while keeping logs on disk raw, and starts the
-#   supervisor out/<id>.sup.sh in its own session. The supervisor reaps the worker, clears what is
-#   left of its process group, and writes out/<id>.exit: that record, not any output line, says the
-#   worker ended. A killed terminal, Ctrl+C or TERM stops the whole group: TERM, then KILL after 5 s.
-#   The runner stays alive after the worker ends so the tab keeps its final status until close
-#   (a program's status clears when it exits).
+# Worker guard. Both modes run the worker and everything it starts with HC_SESSION=orch-worker-guard
+# and HC_TERMINAL_ID, HC_TERMINAL_SOCKET and HC_SOCKET unset (mode A in out/<id>.sh before starting
+# the supervisor; mode B in out/<id>.launch.sh), keeping HC_SCOPE so close finds detached processes.
+# A bare hc run by a worker reaches a throwaway core, never the conductor's. That core may start if
+# a worker runs hc; the conductor stops it at the end of the run, under that session.
+#
+# launch (mode A) runs --cmd-file headless in its own session and process group (setsid), under the
+#   worker guard (see Known limits). stdout goes to out/<id>.log; stderr goes to out/<id>.err, or
+#   into the log for codex and plain. The terminal runs out/<id>.sh, which reports the tab's state
+#   itself via OSC 7501 (working with app and msg=<label> at start; done on exit 0 or error
+#   otherwise with msg="<label>: exit N" when the exit record lands; app word: claude/deepseek ->
+#   claude-code, codex -> codex, agy -> antigravity, plain -> omitted), shows the log (claude and
+#   deepseek through stream.jq) with OSC sequences stripped from what is forwarded to the terminal
+#   while keeping logs on disk raw, sets the worker guard, and starts the supervisor out/<id>.sup.sh
+#   in its own session. The supervisor reaps the worker, clears what is left of its process group,
+#   and writes out/<id>.exit: that record, not any output line, says the worker ended. A killed
+#   terminal, Ctrl+C or TERM stops the whole group: TERM, then KILL after 5 s. The runner stays
+#   alive after the worker ends so the tab keeps its final status until close (a program's status
+#   clears when it exits).
 # start (mode B) starts an interactive agent as its terminal's own program. The terminal runs
-#   out/<id>.launch.sh (mode 600: it can hold secrets), which exports each --env item, unsets
-#   HC_TERMINAL_ID, HC_TERMINAL_SOCKET and HC_SOCKET, and execs the kind's program (claude, codex,
-#   pi or agy, found on the PATH the --env items leave) with the args file as argv.
-#   The guard: the launcher also exports HC_SESSION=orch-worker-guard, so a bare hc run by the
-#   worker reaches a throwaway core, never the conductor's. That core may start if a worker runs
-#   hc; the conductor stops it at the end of the run, under that session. --env may not set
-#   HC_SESSION, HC_SCOPE, HC_TERMINAL_ID, HC_TERMINAL_SOCKET or HC_SOCKET (64 env_reserved, nothing
-#   reserved): close finds what the agent detached by hc's own HC_SCOPE. An args file holds one argument per line, passed
+#   out/<id>.launch.sh (mode 600: it can hold secrets), which exports each --env item, sets the
+#   worker guard, and execs the kind's program (claude, codex, pi or agy, found on the PATH the
+#   --env items leave) with the args file as argv. --env may not set HC_SESSION, HC_SCOPE,
+#   HC_TERMINAL_ID, HC_TERMINAL_SOCKET or HC_SOCKET (64 env_reserved, nothing reserved): close finds
+#   what the agent detached by hc's own HC_SCOPE. An args file holds one argument per line, passed
 #   as is: each line is exactly the characters the agent receives (no shell quoting or expansion;
 #   quotes stay); empty lines are skipped. Codex gets --no-daemon first, so its commands run inside
 #   hc. --env values never go on hc's command line, and a usage error names an item by its key
@@ -193,8 +196,8 @@
 # - hc kill does not sweep detached processes on Unix; close sweeps own-uid processes carrying the
 #   worker terminal's HC_SCOPE with a narrow PID-reuse window (and misses processes that cleared it).
 # - Tab ids (orch-<4-hex run tag>-<id>) can collide across runs that happen to share a 4-hex tag.
-# - Unsetting HC_TERMINAL_ID removes caller identity, but hc still accepts explicit targets from the
-#   same user.
+# - The worker guard redirects a bare hc call; unsetting HC_TERMINAL_ID removes caller identity, but
+#   hc still accepts explicit targets or a session override from the same user.
 # - A supervisor killed by hand, then its terminal ended while no wait runs: the worker runs on until
 #   the next wait or close on it stops its group (status shows running, supervisor_alive false,
 #   pane_present false). Its group is the pgid in out/<id>.started.
@@ -1116,7 +1119,10 @@ trap 'fwd TERM' TERM
 cd "$cwd" || exit 1
 : > "$log"
 emit_status working "$label"
-unset HC_TERMINAL_ID
+# The guard: a bare hc run by the worker reaches a throwaway core, never the conductor's.
+# HC_SCOPE stays: close finds detached processes by it.
+export HC_SESSION=orch-worker-guard
+unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SOCKET
 setsid bash "$sup" "$$" "$(pstart $$)" < /dev/null > "$suplog" 2>&1 &
 s=$!
 ss=$(pstart "$s")

@@ -1833,6 +1833,42 @@ class HcWorkerTest(unittest.TestCase):
         self.assertEqual(self.received_lines(fake_dir), [])
         self.assertEqual(self.worker(run_dir, 'M7-1'), reg)
 
+    def test_32_mode_a_worker_guard(self):
+        cond = self.start_fake_terminal('cond-guard', {'herdr.space': 'sp-guard'})
+        run_dir = self.make_run('aguard')
+        env_file = run_dir / 'worker-env.nul'
+        # Dump the worker's exported environment (never run hc: a bare hc would reach the real guard core).
+        cmd = self.write_cmd(
+            run_dir,
+            'guard',
+            f'env -0 > "{env_file}"\nexit 0\n',
+        )
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+
+        rc, w = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'G1-1', '--label', 'G1 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc, 0, w)
+        rc, waited = self.run_script('wait', '--run', str(run_dir), '--id', 'G1-1', '--timeout', '15000', conductor=cond)
+        self.assertEqual(rc, 0, waited)
+        self.assertEqual(waited['state'], 'finished')
+        self.assertEqual(waited['exit_code'], 0)
+
+        env_map = {}
+        for entry in env_file.read_bytes().split(b'\x00'):
+            if not entry:
+                continue
+            key, _, val = entry.decode('utf-8', errors='replace').partition('=')
+            env_map[key] = val
+
+        self.assertEqual(env_map.get('HC_SESSION'), 'orch-worker-guard')
+        self.assertNotIn('HC_TERMINAL_ID', env_map)
+        self.assertNotIn('HC_TERMINAL_SOCKET', env_map)
+        self.assertNotIn('HC_SOCKET', env_map)
+        self.assertTrue(env_map.get('HC_SCOPE'))
+
 
 if __name__ == '__main__':
     unittest.main()
