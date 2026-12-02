@@ -9,9 +9,9 @@
 # redirect it to the run's out/<task>-<attempt>.json and stderr to a separate
 # file, since Claude Code writes warnings there.
 #
-# --stream: stdout is stream-json instead, one event per line as it happens
-# (for a watched pane: herdr-worker.sh shows it through stream.jq). The result
-# object is the last line: tail -n 1 <log> | jq '{is_error, result, session_id}'
+# With --stream, stdout is stream-json, one event per line. hc-worker.sh and
+# herdr-worker.sh show it in the tab through stream.jq. Read the final result with
+# tail -n 1 <log> | jq '{is_error, result, session_id}'
 #
 # Key: $OPENROUTER_API_KEY, else ~/.config/openrouter/api_key.
 # Model: $DEEPSEEK_WORKER_MODEL, default deepseek/deepseek-v4.1-flash-1017.

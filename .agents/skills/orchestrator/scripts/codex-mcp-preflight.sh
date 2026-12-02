@@ -9,9 +9,8 @@
 #   uses, with the list beside it, or with --list, a task's copy (absolute path; the dispatch sets the
 #   same file as CODEX_NO_MCP_ARGS). CODEX_NO_MCP_ARGS from the caller's environment is never used.
 # Mode B worker (--args-file): codex runs with the -c/--config and --enable/--disable pairs of the
-#   worker's args file (one argument per line, as herdr-worker.sh reads it); -m, -a, -s, --add-dir and
-#   a leading `resume <id>` are passed over; any other argument is a mismatch, as this check can't
-#   mirror it.
+#   worker's args file. hc-worker.sh and herdr-worker.sh read one argument per line. The check skips
+#   -m, -a, -s, --add-dir and a leading `resume <id>`. Any other argument is a mismatch.
 # From DIR, twice: as is, and with DIR trusted in memory (Codex reads a checkout's .codex/config.toml
 # only once the checkout is trusted, and the trust dialog or a companion task can save that trust in
 # the user's config later), it reads:
@@ -44,9 +43,9 @@
 # this version doesn't list is a mismatch too, so a renamed or dropped feature is noticed.
 # Not covered: a tool's own approval_mode (no command shows it: with --give-back the JSON lists the
 # approval_mode lines of the user's config and the checkout's .codex/config.toml, for the user);
-# Codex's own codex_tui server, which no setting removes (herdr-worker.sh mcp shows what a mode B
-# worker really has connected); and managed requirements (requirements.toml, MDM), which can refuse
-# web_search "disabled" at a turn.
+# Codex's own codex_tui server, which no setting removes (hc-worker.sh mcp and herdr-worker.sh mcp
+# show what a mode B worker has connected), and managed requirements (requirements.toml, MDM),
+# which can refuse web_search "disabled" at a turn.
 # Prints one JSON object: {ok, route, cwd, codex, list|args_file, give_back, give_back_web,
 # checks: {as_is, trusted}, mismatches, approval_lines?}; a pass's facts are {servers, features,
 # features_named_unlisted, features_named_removed, plugin_back, web_search, give_back}. Exit 0 as
