@@ -338,6 +338,7 @@ class HcWorkerTest(unittest.TestCase):
         run_dir = self.make_run('inspace')
         run_real = str(run_dir.resolve())
         run_tag = hashlib.sha1(run_real.encode()).hexdigest()[:4]
+        expected_space = f'orch-{run_tag}'
         cmd = self.write_cmd(run_dir, 'w1', 'echo started; sleep 60\n')
 
         rc, data = self.run_script(
@@ -352,7 +353,7 @@ class HcWorkerTest(unittest.TestCase):
         )
         self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
         self.assertEqual(rc, 0)
-        self.assertEqual(data['space'], 'sp-alpha')
+        self.assertEqual(data['space'], expected_space)
         self.assertEqual(data['tab_id'], f'orch-{run_tag}-T1-1')
         self.assertIs(data['tab_named'], False)
         self.assertEqual(data['state'], 'running')
@@ -364,26 +365,30 @@ class HcWorkerTest(unittest.TestCase):
         tpid = data['terminal_pid']
         self.assertIsInstance(tpid, int)
 
-        # Worker terminal carries run labels and conductor's space.
+        # Worker terminal carries run labels and the run's own space, not the conductor's.
         term = self.hc_json('get', '--json', pane)
         self.assertEqual(term['state'], 'live')
         self.assertEqual(term['pid'], tpid)
         self.assertEqual(term['labels'].get('orch.run'), run_tag)
         self.assertEqual(term['labels'].get('orch.id'), 'T1-1')
-        self.assertEqual(term['labels'].get('herdr.space'), 'sp-alpha')
+        self.assertEqual(term['labels'].get('herdr.space'), expected_space)
         self.assertEqual(term['labels'].get('herdr.tab'), f'orch-{run_tag}-T1-1')
         self.assertEqual(term['status']['state'], 'working')
         self.assertEqual(term['status']['app'], 'claude-code')
         self.assertEqual(term['status']['msg'], 'T1 claude high')
 
-        # Conductor got pinned.
+        # Conductor stayed in its own space and got pinned.
         cond_term = self.hc_json('get', '--json', cond)
+        self.assertEqual(cond_term['labels'].get('herdr.space'), 'sp-alpha')
         self.assertEqual(cond_term['labels'].get('herdr.pinned'), '1')
 
-        # Registry recorded space, conductor, and worker.
+        # Registry recorded the run's own space, conductor, and worker.
         reg = json.loads((run_dir / 'workers.json').read_text())
         self.assertEqual(reg['run'], run_real)
-        self.assertEqual(reg['space'], 'sp-alpha')
+        self.assertEqual(reg['space'], expected_space)
+        self.assertIs(reg['space_new'], True)
+        self.assertEqual(reg['space_label'], 'run inspace')
+        self.assertIs(reg['space_named'], False)
         self.assertEqual(reg['conductor'], cond)
         self.assertEqual(len(reg['workers']), 1)
         self.assertIs(reg['workers'][0]['tab_named'], False)
@@ -391,7 +396,10 @@ class HcWorkerTest(unittest.TestCase):
         # status reports hc live fields + supervisor_alive + pane_present.
         rc, st = self.run_script('status', '--run', str(run_dir), conductor=cond)
         self.assertEqual(rc, 0)
-        self.assertEqual(st['space'], 'sp-alpha')
+        self.assertEqual(st['space'], expected_space)
+        self.assertIs(st['space_new'], True)
+        self.assertEqual(st['space_label'], 'run inspace')
+        self.assertIs(st['space_named'], False)
         self.assertEqual(st['conductor'], cond)
         w = st['workers'][0]
         self.assertIs(w['live']['pane_present'], True)
@@ -878,6 +886,8 @@ class HcWorkerTest(unittest.TestCase):
     def test_13_partial_launch_cleanup_and_bounded_startup_error(self):
         cond = self.start_fake_terminal('cond-pl', {'herdr.space': 'sp-pl'})
         run_dir = self.make_run('partial')
+        run_tag = hashlib.sha1(str(run_dir.resolve()).encode()).hexdigest()[:4]
+        expected_space = f'orch-{run_tag}'
         cmd = self.write_cmd(run_dir, 'w', 'sleep 60\n')
         self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
 
@@ -904,7 +914,10 @@ class HcWorkerTest(unittest.TestCase):
         reg = json.loads((run_dir / 'workers.json').read_text())
         self.assertEqual(reg['conductor'], cond)
         self.assertEqual(reg['session'], self.session)
-        self.assertEqual(reg['space'], 'sp-pl')
+        self.assertEqual(reg['space'], expected_space)
+        self.assertIs(reg['space_new'], True)
+        self.assertEqual(reg['space_label'], 'run partial')
+        self.assertIs(reg['space_named'], False)
         self.assertEqual(self.hc_json('get', '--json', cond)['labels'].get('herdr.pinned'), '1')
         w0 = reg['workers'][0]
         self.assertEqual(w0['id'], 'PL1-1')
@@ -1120,6 +1133,7 @@ class HcWorkerTest(unittest.TestCase):
         cond = self.start_fake_terminal('cond-b17', {'herdr.space': 'sp-b17'})
         run_dir = self.make_run('bstart')
         run_tag = hashlib.sha1(str(run_dir.resolve()).encode()).hexdigest()[:4]
+        expected_space = f'orch-{run_tag}'
         secret = 'hello world $HOME "q"'
         rc, data, fake_dir, report = self.start_agent(
             run_dir, cond, 'B1-1', extra=(f'--env=FAKE_VAR={secret}',),
@@ -1135,16 +1149,23 @@ class HcWorkerTest(unittest.TestCase):
 
         w = self.worker(run_dir, 'B1-1')
         self.assertEqual(w['mode'], 'B')
-        self.assertEqual(w['space'], 'sp-b17')
+        self.assertEqual(w['space'], expected_space)
         term = self.hc_json('get', '--json', w['pane_id'])
         self.assertEqual(term['state'], 'live')
         self.assertEqual(term['pid'], w['terminal_pid'])
         self.assertEqual(term['labels'].get('orch.run'), run_tag)
         self.assertEqual(term['labels'].get('orch.id'), 'B1-1')
-        self.assertEqual(term['labels'].get('herdr.space'), 'sp-b17')
+        self.assertEqual(term['labels'].get('herdr.space'), expected_space)
         self.assertEqual(term['labels'].get('herdr.tab'), f'orch-{run_tag}-B1-1')
         self.assertIsNone(term['parent'])
         self.assertEqual(term['status']['state'], 'idle')
+        cond_term = self.hc_json('get', '--json', cond)
+        self.assertEqual(cond_term['labels'].get('herdr.space'), 'sp-b17')
+        self.assertEqual(cond_term['labels'].get('herdr.pinned'), '1')
+        reg17 = json.loads((run_dir / 'workers.json').read_text())
+        self.assertEqual(reg17['space'], expected_space)
+        self.assertIs(reg17['space_new'], True)
+        self.assertIs(reg17['space_named'], False)
         # --env values travel in the launcher file only: not on hc's command line.
         launcher = run_dir / 'out' / 'B1-1.launch.sh'
         self.assertEqual(term['argv'], ['bash', str(launcher.resolve())])
@@ -1868,6 +1889,163 @@ class HcWorkerTest(unittest.TestCase):
         self.assertNotIn('HC_TERMINAL_SOCKET', env_map)
         self.assertNotIn('HC_SOCKET', env_map)
         self.assertTrue(env_map.get('HC_SCOPE'))
+
+    def make_herdr_app_wrapper(self, run_dir, name, log_path):
+        bin_dir = run_dir / f'bin-{name}'
+        bin_dir.mkdir(exist_ok=True)
+        wrapper = bin_dir / 'herdr-app'
+        wrapper.write_text(
+            '#!/usr/bin/env bash\n'
+            f'printf "%s\\n" "$*" >> {str(log_path)!r}\n'
+            'exit 0\n'
+        )
+        wrapper.chmod(0o755)
+        return {'PATH': f'{bin_dir}:{self.base_env["PATH"]}'}
+
+    def test_33_registry_with_other_space_moves_to_own_space(self):
+        # Part A: a registry that recorded another space (space_new: false) moves to orch-<tag>
+        # on the next launch, while earlier workers keep their labels and stay reachable.
+        cond = self.start_fake_terminal('cond-mig', {'herdr.space': 'sp-cond'})
+        run_dir = self.make_run('migrate')
+        run_tag = hashlib.sha1(str(run_dir.resolve()).encode()).hexdigest()[:4]
+        own_space = f'orch-{run_tag}'
+        cmd = self.write_cmd(run_dir, 'w', 'sleep 60\n')
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+
+        rc0, w_old = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'OLD-1', '--label', 'OLD plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc0, 0, w_old)
+        old_pane = w_old['pane_id']
+
+        # Put the run into the pre-HC6 state: recorded conductor space with space_new: false.
+        self.hc('label', '--json', old_pane, 'herdr.space=sp-cond')
+        reg_path = run_dir / 'workers.json'
+        reg_old = json.loads(reg_path.read_text())
+        reg_old['space'] = 'sp-cond'
+        reg_old['space_new'] = False
+        reg_old['space_label'] = None
+        reg_old['space_named'] = None
+        reg_old['workers'][0]['space'] = 'sp-cond'
+        reg_path.write_text(json.dumps(reg_old))
+
+        rc1, w_new = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'NEW-1', '--label', 'NEW plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc1, 0, w_new)
+        self.assertEqual(w_new['space'], own_space)
+        self.assertEqual(w_new['tab_id'], f'orch-{run_tag}-NEW-1')
+
+        new_term = self.hc_json('get', '--json', w_new['pane_id'])
+        self.assertEqual(new_term['labels'].get('herdr.space'), own_space)
+        self.assertEqual(new_term['labels'].get('herdr.tab'), f'orch-{run_tag}-NEW-1')
+        self.assertEqual(new_term['labels'].get('orch.run'), run_tag)
+        self.assertEqual(new_term['labels'].get('orch.id'), 'NEW-1')
+
+        # Earlier worker keeps its original labels and stays untouched in the old space.
+        old_term = self.hc_json('get', '--json', old_pane)
+        self.assertEqual(old_term['state'], 'live')
+        self.assertEqual(old_term['labels'].get('herdr.space'), 'sp-cond')
+        self.assertEqual(old_term['labels'].get('herdr.tab'), f'orch-{run_tag}-OLD-1')
+        self.assertEqual(old_term['labels'].get('orch.run'), run_tag)
+        self.assertEqual(old_term['labels'].get('orch.id'), 'OLD-1')
+
+        # Conductor stayed in its own space and remained pinned.
+        cond_term = self.hc_json('get', '--json', cond)
+        self.assertEqual(cond_term['labels'].get('herdr.space'), 'sp-cond')
+        self.assertEqual(cond_term['labels'].get('herdr.pinned'), '1')
+
+        reg_after = json.loads(reg_path.read_text())
+        self.assertEqual(reg_after['space'], own_space)
+        self.assertIs(reg_after['space_new'], True)
+        self.assertEqual(reg_after['space_label'], 'run migrate')
+        self.assertIs(reg_after['space_named'], False)
+        self.assertEqual(reg_after['conductor'], cond)
+        self.assertIs(reg_after['pinned'], True)
+        self.assertEqual(reg_after['session'], self.session)
+        by_id = {w['id']: w for w in reg_after['workers']}
+        self.assertEqual(by_id['OLD-1']['space'], 'sp-cond')
+        self.assertEqual(by_id['NEW-1']['space'], own_space)
+
+        # status finds both workers live and retries naming only the run's new space when the app is available.
+        app_log = run_dir / 'herdr-app.log'
+        app_env = self.make_herdr_app_wrapper(run_dir, 'app', app_log)
+        rc_st, st = self.run_script('status', '--run', str(run_dir), conductor=cond, env_extra=app_env)
+        self.assertEqual(rc_st, 0, st)
+        self.assertEqual(st['space'], own_space)
+        self.assertIs(st['space_new'], True)
+        self.assertEqual(st['space_label'], 'run migrate')
+        self.assertIs(st['space_named'], True)
+        st_by_id = {w['id']: w for w in st['workers']}
+        self.assertIs(st_by_id['OLD-1']['live']['pane_present'], True)
+        self.assertIs(st_by_id['NEW-1']['live']['pane_present'], True)
+        log_lines = app_log.read_text().splitlines()
+        self.assertIn(f'do space.rename --id {own_space} --name run migrate', log_lines)
+        self.assertFalse(any('sp-cond' in ln for ln in log_lines))
+
+        # A subsequent launch reuses the named run space without re-renaming it.
+        rc2, w_next = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'NEW-2', '--label', 'NEW2 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond, env_extra=app_env,
+        )
+        self.assertEqual(rc2, 0, w_next)
+        self.assertEqual(w_next['space'], own_space)
+        space_renames = [ln for ln in app_log.read_text().splitlines() if 'space.rename' in ln]
+        self.assertEqual(len(space_renames), 1)
+
+        # close still finds and closes the earlier worker by its own record.
+        rc_cl, cl = self.run_script('close', '--run', str(run_dir), '--id', 'OLD-1', conductor=cond)
+        self.assertEqual(rc_cl, 0, cl)
+        self.assertEqual(cl['state'], 'closed')
+        self.assertIs(cl['pane_closed'], True)
+        self.assertEqual(self.hc('get', '--json', old_pane, check=False).returncode, 3)
+        self.assertEqual(self.hc_json('get', '--json', w_new['pane_id'])['state'], 'live')
+
+        # Part B: mode B start also moves a registry with space_new: false to the run's own space.
+        cond2 = self.start_fake_terminal('cond-migb', {'herdr.space': 'sp-cond2'})
+        run_dir2 = self.make_run('migmodeb')
+        run_tag2 = hashlib.sha1(str(run_dir2.resolve()).encode()).hexdigest()[:4]
+        own_space2 = f'orch-{run_tag2}'
+        cmd2 = self.write_cmd(run_dir2, 'w', 'sleep 60\n')
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir2), '--all', conductor=cond2)
+
+        rc_b0, w_bold = self.run_script(
+            'launch', '--run', str(run_dir2), '--id', 'OLDB-1', '--label', 'OLDB plain',
+            '--cwd', str(run_dir2), '--harness', 'plain', '--cmd-file', str(cmd2),
+            conductor=cond2,
+        )
+        self.assertEqual(rc_b0, 0, w_bold)
+        oldb_pane = w_bold['pane_id']
+        self.hc('label', '--json', oldb_pane, 'herdr.space=sp-cond2')
+        reg2_path = run_dir2 / 'workers.json'
+        reg2_old = json.loads(reg2_path.read_text())
+        reg2_old['space'] = 'sp-cond2'
+        reg2_old['space_new'] = False
+        reg2_old['space_label'] = None
+        reg2_old['space_named'] = None
+        reg2_old['workers'][0]['space'] = 'sp-cond2'
+        reg2_path.write_text(json.dumps(reg2_old))
+
+        rc_b1, b_data, _, _ = self.start_agent(
+            run_dir2, cond2, 'NEWB-1', extra=('--workspace-label', 'custom run'),
+        )
+        self.assertEqual(rc_b1, 0, b_data)
+        newb = self.worker(run_dir2, 'NEWB-1')
+        self.assertEqual(newb['space'], own_space2)
+        self.assertEqual(self.hc_json('get', '--json', newb['pane_id'])['labels'].get('herdr.space'), own_space2)
+        self.assertEqual(self.hc_json('get', '--json', oldb_pane)['labels'].get('herdr.space'), 'sp-cond2')
+        reg2_after = json.loads(reg2_path.read_text())
+        self.assertEqual(reg2_after['space'], own_space2)
+        self.assertIs(reg2_after['space_new'], True)
+        self.assertEqual(reg2_after['space_label'], 'custom run')
+        self.assertIs(reg2_after['space_named'], False)
+        self.assertEqual(reg2_after['conductor'], cond2)
+        self.assertIs(reg2_after['pinned'], True)
 
 
 if __name__ == '__main__':

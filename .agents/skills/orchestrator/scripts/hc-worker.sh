@@ -17,18 +17,20 @@
 # Every hc call runs with HC_TERMINAL_ID unset, and every worker starts with --no-parent --no-notify,
 # so hc never injects parent notes into the conductor and workers outlive the conductor terminal.
 #
-# Space and tabs. At the run's first launch or start, hc-worker.sh reads the conductor's herdr.space
-# label (hc get <conductor> --json), reserves the run's session (HC_SESSION or "default"), space,
-# conductor and the worker's starting entry in <run>/workers.json under the lock before spawning,
-# then checks that the recorded conductor (if live) carries herdr.pinned=1 and sets it if not. A
-# failed pin never fails a launch (recorded as pinned: false and retried on the next launch).
-# Without a conductor space, the run gets a new space id orch-<run tag> and tries to name it
-# "run <run slug>" (or --workspace-label). Later launches and later sessions reuse the recorded
-# space; any call from a different hc session exits 64 (other_session) before any hc or process
-# action. Each worker runs in its own terminal labelled orch.run, orch.id, herdr.space and
-# herdr.tab=orch-<run tag>-<id>, then best-effort renamed with "herdr-app do tab.rename"; tab_named
-# records whether the app window accepted the rename, and status retries unnamed tabs (and an
-# unnamed new space).
+# Space and tabs. Every run gets its own space id orch-<run tag>, named "run <run slug>" (or
+# --workspace-label), while the conductor stays in its own space. At the run's first launch or
+# start, hc-worker.sh verifies the conductor terminal (hc get <conductor> --json) and reserves the
+# run's session (HC_SESSION or "default"), space (space_new: true), conductor and the worker's
+# starting entry in <run>/workers.json under the lock before spawning. It then checks that the
+# recorded conductor (if live) carries herdr.pinned=1 and sets it if not; a failed pin never fails
+# a launch (recorded as pinned: false and retried on the next launch). Later launches and later
+# sessions reuse the recorded run space; a registry that recorded another space moves to the run's
+# own space at the next launch or start while earlier workers keep their tabs where they are. Any
+# call from a different hc session exits 64 (other_session) before any hc or process action. Each
+# worker runs in its own terminal labelled orch.run, orch.id, herdr.space and
+# herdr.tab=orch-<run tag>-<id>, then best-effort renames the run space (while space_named is false)
+# and the tab with "herdr-app do space.rename" and "herdr-app do tab.rename"; space_named and
+# tab_named record whether the app window accepted them, and status retries any that remain false.
 #
 # Worker guard. Both modes run the worker and everything it starts with HC_SESSION=orch-worker-guard
 # and HC_TERMINAL_ID, HC_TERMINAL_SOCKET and HC_SOCKET unset (mode A in out/<id>.sh before starting
@@ -118,7 +120,8 @@
 #   (state_not_shown) with shown unchanged. Mode A only: a mode B agent reports its own state.
 # status reports what hc get says now (state, status, pid, exit_code) alongside the registry entry
 #   and pane_present, with supervisor_alive and exit_record (mode A) or hc's turn count and
-#   report_written_this_turn (mode B), and retries best-effort naming for unnamed tabs.
+#   report_written_this_turn (mode B), and retries best-effort naming for unnamed tabs and an
+#   unnamed run space.
 # close marks the worker closing, kills the verified terminal (hc kill: a hangup, then more), stops
 #   the verified process group (mode A: TERM, KILL after 5 s), stops any leftover own-uid process
 #   whose /proc/*/environ carries the worker terminal's HC_SCOPE (never the conductor's, another
@@ -176,8 +179,8 @@
 # closing, finished, stopped, lost and gone change only to closing or closed.
 #
 # Known limits (one developer's tool on one machine; no service manager, no cgroups):
-# - Tab names (and a new run space's name) need the Herdr desktop window open; without it, launch
-#   records tab_named false and status retries when a window is open.
+# - Tab names and the run space's name need the Herdr desktop window open; without it, launch
+#   records tab_named or space_named false and status retries when a window is open.
 # - state works through the live runner polling out/<id>.mark; once the runner exits, no new mark
 #   can be shown.
 # - Overlapping state calls for one worker can commit shown in reverse order if both confirm against
@@ -195,7 +198,8 @@
 #   a narrow address race between hc get and the act.
 # - hc kill does not sweep detached processes on Unix; close sweeps own-uid processes carrying the
 #   worker terminal's HC_SCOPE with a narrow PID-reuse window (and misses processes that cleared it).
-# - Tab ids (orch-<4-hex run tag>-<id>) can collide across runs that happen to share a 4-hex tag.
+# - Space and tab ids (orch-<4-hex run tag>, orch-<4-hex run tag>-<id>) can collide across runs
+#   that happen to share a 4-hex tag.
 # - The worker guard redirects a bare hc call; unsetting HC_TERMINAL_ID removes caller identity, but
 #   hc still accepts explicit targets or a session override from the same user.
 # - A supervisor killed by hand, then its terminal ended while no wait runs: the worker runs on until
@@ -1335,34 +1339,49 @@ ensure_conductor_pinned() {  # ensure recorded conductor (if live) has herdr.pin
 
 # ---- reserving and spawning a worker's terminal (both modes)
 
-SPACE="" SPACE_NEW=false SPACE_LABEL="" SPACE_NAMED=null FIRST_LAUNCH=0 AGENT="" TAB="" PANE=""
-reserve_begin() {  # takes the lock, checks the registry and the id, and settles the run's space (SPACE...)
-  local reg_snap cspace
+SPACE="" SPACE_NEW=false SPACE_LABEL="" SPACE_NAMED=null INIT_RUN=0 SPACE_UPDATE=0 AGENT="" TAB="" PANE=""
+reserve_begin() {  # takes the lock, checks the registry and the id, and settles the run's own space (SPACE...)
+  local reg_snap own_space cur_space cur_space_new cur_cond cur_sess
   lock
   reg_snap=$(reg_read)
   check_reg_json "$reg_snap"
   check_unique_id "$reg_snap"
-  SPACE=$(jq -r '.space // empty' <<< "$reg_snap") SPACE_NEW=false SPACE_LABEL="" SPACE_NAMED=null FIRST_LAUNCH=0
-  if [ -z "$SPACE" ]; then
-    FIRST_LAUNCH=1
+  own_space="orch-$RUNTAG"
+  cur_space=$(jq -r '.space // empty' <<< "$reg_snap")
+  cur_space_new=$(jq -r '.space_new // false' <<< "$reg_snap")
+  cur_cond=$(jq -r '.conductor // empty' <<< "$reg_snap")
+  cur_sess=$(jq -r '.session // empty' <<< "$reg_snap")
+  INIT_RUN=0 SPACE_UPDATE=0
+  if [ -z "$cur_cond" ] || [ -z "$cur_sess" ]; then
+    INIT_RUN=1
     h get --json "$CONDUCTOR"
-    cspace=$(jq -r '.labels["herdr.space"] // empty' <<< "$HOUT")
-    if [ -n "$cspace" ]; then
-      SPACE=$cspace
-    else
-      SPACE="orch-$RUNTAG"
-      SPACE_NEW=true
-      SPACE_LABEL=${WS_LABEL:-run $SLUG}
-      SPACE_NAMED=false
-    fi
+  fi
+  if [ "$cur_space" = "$own_space" ] && [ "$cur_space_new" = true ]; then
+    SPACE=$cur_space
+    SPACE_NEW=true
+    SPACE_LABEL=$(jq -r '.space_label // empty' <<< "$reg_snap")
+    SPACE_NAMED=$(jq -r 'if .space_named == true then "true" elif .space_named == false then "false" else "null" end' <<< "$reg_snap")
+  else
+    SPACE=$own_space
+    SPACE_NEW=true
+    SPACE_LABEL=${WS_LABEL:-run $SLUG}
+    SPACE_NAMED=false
+    SPACE_UPDATE=1
   fi
 }
-reserve_commit() {  # reserve_commit ENTRY: the starting entry (and on first launch, space/conductor/session), before spawning or pinning
-  if [ "$FIRST_LAUNCH" = 1 ]; then
-    reg_apply --argjson e "$1" --arg sess "$SESSION" --arg sp "$SPACE" --arg cond "$CONDUCTOR" \
-      --argjson sn "$SPACE_NEW" --arg sl "$SPACE_LABEL" --argjson snamed "$SPACE_NAMED" \
-      '.session = $sess | .space = $sp | .conductor = $cond | .pinned = false | .space_new = $sn
-       | .space_label = (if $sl == "" then null else $sl end) | .space_named = $snamed
+reserve_commit() {  # reserve_commit ENTRY: the starting entry (and run session/conductor/space as needed), before spawning or pinning
+  if [ "$INIT_RUN" = 1 ] || [ "$SPACE_UPDATE" = 1 ]; then
+    reg_apply --argjson e "$1" --argjson init "$INIT_RUN" --argjson upd "$SPACE_UPDATE" \
+      --arg sess "$SESSION" --arg cond "$CONDUCTOR" \
+      --arg sp "$SPACE" --argjson sn "$SPACE_NEW" --arg sl "$SPACE_LABEL" --argjson snamed "$SPACE_NAMED" \
+      '(if $init == 1 then
+          (if (.session // "") == "" then .session = $sess else . end)
+          | (if (.conductor // "") == "" then .conductor = $cond | .pinned = false else . end)
+        else . end)
+       | (if $upd == 1 then
+            .space = $sp | .space_new = $sn
+            | .space_label = (if $sl == "" then null else $sl end) | .space_named = $snamed
+          else . end)
        | .workers += [$e]'
   else
     reg_apply --argjson e "$1" '.workers += [$e]'
@@ -1396,7 +1415,7 @@ spawn_terminal() {  # spawn_terminal SCRIPT: the worker's terminal runs "bash SC
   hscope=$(proc_scope "$tpid")
   CLEANUP_SCOPE=$hscope
 
-  if [ "$FIRST_LAUNCH" = 1 ] && [ "$SPACE_NEW" = true ]; then
+  if [ "$SPACE_NEW" = true ] && [ "$SPACE_NAMED" = false ] && [ -n "$SPACE_LABEL" ]; then
     if rename_space "$SPACE" "$SPACE_LABEL"; then
       reg_apply '.space_named = true'
     fi
