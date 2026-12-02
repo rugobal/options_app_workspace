@@ -127,28 +127,34 @@
 #   if any failed (leaving failed workers closing). This script never closes a space or tab itself
 #   and never kills a terminal without the run's orch.run label and recorded pid.
 # mcp (mode B Codex) sends `/mcp verbose` to a ready Codex worker after two identical screen reads
-#   one read interval apart (250 ms), through hc like prompt: `hc send --if idle` when idle, or an
-#   hc get then a plain send when done. It reads the list Codex prints into its transcript from
-#   `hc read`, dropping leading and trailing `[hc] ` note rows (`[hc] incomplete: ...`, `[hc] only
-#   its screen: ...`). No turn opens, and the registry's lifecycle state never changes.
+#   one read interval apart (250 ms, ignoring boundary `[hc] ` notes and braille-pattern characters
+#   U+2800-U+28FF from Codex's welcome animation), through hc like prompt: `hc send --if idle` when
+#   idle, or an hc get then a plain send when done. It reads the list Codex prints into its
+#   transcript from `hc read`, dropping leading and trailing `[hc] ` note rows (`[hc] incomplete:
+#   ...`, `[hc] only its screen: ...`). No turn opens, and the registry's lifecycle state never
+#   changes.
 #   Refuses before sending, typing nothing: 64 turn_open while a delivered turn is open; 64
 #   agent_working while the agent works; 5 at a dialog (status blocked, or the Codex dialog rule);
-#   3 on error, no status yet, or too little time left to settle, run hc send's start check (~4 s)
-#   and read (needs --timeout 5000 or more to send); 4 gone.
+#   3 on error, no status yet, hc send exit 5 (output has not settled) with no time left to retry,
+#   or too little time left to settle, run hc send's start check (~4 s) and read (needs --timeout
+#   5000 or more to send); 4 gone.
 #   0: {id, agent_name, state, servers: [{name, environment, status, tools, tool_names}], connected:
 #   {NAME: [TOOL...]}}, tool_names for connected servers only, environment the word Codex prints in a
-#   server row's note (null when none). A 0 needs Codex's own codex_tui connected. Freshness:
-#   nothing is sent while a list is on screen (1, reason list_on_screen, sent false), and the answer
-#   must be the only list on screen, with its /mcp echo directly below what ended the transcript
-#   before the send (else not_new). Every row of the list to the `›` composer is read by structure
-#   (server row, then Auth, Tools, Resources and Resource templates, closed by a blank row); a
-#   duplicate server name fails as duplicate_server. 1 mcp_unreadable (error.detail: reason, sent,
-#   screen cut to 40 rows and redacted) when no such list sits above a composer in time (default
-#   15000 ms); reasons: list_on_screen, no_heading, more_than_one_list, no_composer_below, no_echo,
-#   not_new, unexpected_row, list_not_last, no_servers, list_cut, tools_unreadable, no_codex_tui,
-#   duplicate_server, time_up (composer_not_empty from herdr-worker.sh cannot happen on hc because
-#   passive composer footer hints are not read). A dialog after the list is 5; a turn opened by it
-#   (working, or hc's turn counter advancing) is 1 mcp_turn_opened; 4 gone, registry unchanged.
+#   server row's note (null when none). A 0 needs Codex's own codex_tui connected, and every parsed
+#   server/tool value is checked against out/<id>.secrets.json first (a match, or missing/invalid
+#   redaction data, fails with 1 mcp_unreadable reason secret_in_list and a redacted or withheld
+#   screen). Freshness: nothing is sent while a list is on screen (1, reason list_on_screen, sent
+#   false), and the answer must be the only list on screen, with its /mcp echo directly below what
+#   ended the transcript before the send (else not_new). Every row of the list to the `›` composer
+#   is read by structure (server row, then Auth, Tools, Resources and Resource templates, closed by
+#   a blank row); a duplicate server name fails as duplicate_server. 1 mcp_unreadable (error.detail:
+#   reason, sent, screen cut to 40 rows and redacted) when no such list sits above a composer in
+#   time (default 15000 ms); reasons: list_on_screen, no_heading, more_than_one_list,
+#   no_composer_below, no_echo, not_new, unexpected_row, list_not_last, no_servers, list_cut,
+#   tools_unreadable, no_codex_tui, duplicate_server, secret_in_list, time_up (composer_not_empty
+#   from herdr-worker.sh cannot happen on hc because passive composer footer hints are not read). A
+#   dialog after the list is 5; a turn opened by it (working, or hc's turn counter advancing) is 1
+#   mcp_turn_opened; 4 gone, registry unchanged.
 #
 # Ownership. The registry <run>/workers.json records the canonical run path and hc session; a
 # registry from another run (foreign_registry) or another hc session (other_session) is refused.
@@ -2070,12 +2076,27 @@ mcp_unreadable_detail() {  # mcp_unreadable_detail REASON SENT RAW_SCREEN: cut a
   printf '%s' "$cut" | jq -Rsc --arg r "$1" --argjson sent "$2" "${SEC_ARGS[@]}" \
     "$RED_JQ"'{reason: $r, sent: $sent, screen: (if . == "" then "" else red end)}'
 }
+mcp_settle_key() {  # mcp_settle_key TEXT: normalize for the pre-send settle check (ignore boundary [hc] notes and braille U+2800-U+28FF)
+  printf '%s' "$1" | jq -Rsr '
+    split("\n") | map(gsub("[\u2800-\u28ff]"; " ") | sub("\\s+$"; ""))
+    | ([to_entries[] | select(.value != "" and (.value | startswith("[hc] ") | not)) | .key]) as $k
+    | if $k == [] then "" else .[$k[0]:($k[-1] + 1)] | join("\n") end'
+}
+mcp_no_secret() {  # mcp_no_secret RES_JSON: 0 only when redaction data is valid and no parsed string contains a secret
+  sec_args
+  printf '%s' "$1" | jq -e "${SEC_ARGS[@]}" '
+    $sec[0] != null and (
+      ($sec[0] | map(select(length > 0)) | unique) as $s
+      | [.servers[] | .name, (.environment // empty), .status, (.tool_names // [])[]] as $vals
+      | (any($vals[]; . as $t | any($s[]; . as $v | ($t | contains($v)))) | not)
+    )' > /dev/null 2>&1
+}
 
 cmd_mcp() {
   require --run "$RUN" --id "$ID"
   setup_run
   parse_timeout 15000
-  local deadline=$(($(now_ms) + T)) have_prev=0 previous="" norm before pre_turn raw res reason="" cond=()
+  local deadline=$(($(now_ms) + T)) have_prev=0 previous="" settle before pre_turn raw res reason="" cond=()
   load_worker
   mode_b_worker
   [ "$(wf harness)" = codex ] || fail 64 usage "mcp is for mode B Codex workers; $ID runs $(wf harness)"
@@ -2084,51 +2105,64 @@ cmd_mcp() {
   if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked)$ ]]; then
     fail 64 turn_open "turn $(wf turn) is still open: wait for it to end first"
   fi
-  # Settle on two identical screen reads 250 ms apart before taking the anchor.
+  # Settle on two identical screen reads 250 ms apart before taking the anchor (ignoring braille animation),
+  # then send `/mcp verbose`. If hc send refuses with exit 5 (output has not settled, nothing typed),
+  # re-settle and retry while the deadline still has room for hc send and a read, else exit 3.
   while :; do
+    have_prev=0 previous=""
+    while :; do
+      case $AGENT_STATUS in
+        blocked) emit_b 5 "$(screen_tail)" ;;
+        working) fail 64 agent_working "agent $(wf agent_name) is working: wait for it to settle first" ;;
+      esac
+      mcp_read
+      raw=$MCP_TEXT
+      if [[ $AGENT_STATUS =~ ^(unknown|idle|done)$ ]] && codex_dialog "$(strip_hc_notes "$raw")"; then
+        AGENT_STATUS=blocked
+        emit_b 5 "$(cut_screen "$raw")"
+      fi
+      case $AGENT_STATUS in
+        idle|done) ;;
+        *) emit_b 3 "$(cut_screen "$raw")" ;;   # error or no report yet
+      esac
+      # A list already on screen could be taken for this call's, even if it scrolls out while waiting.
+      [ "$(mcp_parse "$raw" "" | jq -r .reason)" != list_on_screen ] ||
+        fail 1 mcp_unreadable "an MCP list is already on screen, so a new one can't be told from it; nothing was sent" \
+          "$(mcp_unreadable_detail list_on_screen false "$raw")"
+      settle=$(mcp_settle_key "$raw")
+      if [ "$have_prev" = 1 ] && [ "$settle" = "$previous" ]; then break; fi
+      have_prev=1
+      previous=$settle
+      # Leave an interval for another sample, hc send's start check (~4 s) and a read.
+      [ "$((deadline - $(now_ms)))" -ge "$((MCP_SEND_MS + 2 * READ_MS))" ] || emit_b 3 "$(cut_screen "$raw")"
+      nap "$READ_MS" "$deadline"
+      term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
+    done
+    before=$raw
+    # Delivery needs time left for hc send's start check and a read; otherwise nothing is sent (3).
+    [ "$((deadline - $(now_ms)))" -ge "$((MCP_SEND_MS + READ_MS))" ] || emit_b 3 "$(cut_screen "$before")"
+    # Fresh hc get immediately before sending: --if idle when idle, plain send when done.
+    term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
     case $AGENT_STATUS in
       blocked) emit_b 5 "$(screen_tail)" ;;
       working) fail 64 agent_working "agent $(wf agent_name) is working: wait for it to settle first" ;;
+      idle) cond=(--if idle) ;;
+      done) cond=() ;;
+      *) emit_b 3 "$(cut_screen "$before")" ;;
     esac
-    mcp_read
-    raw=$MCP_TEXT
-    norm=$(strip_hc_notes "$raw")
-    if [[ $AGENT_STATUS =~ ^(unknown|idle|done)$ ]] && codex_dialog "$norm"; then
-      AGENT_STATUS=blocked
-      emit_b 5 "$(cut_screen "$raw")"
+    pre_turn=$B_TURN
+    if hcall send --json "${cond[@]}" -- "$B_ADDR" "/mcp verbose"; then
+      break
     fi
-    case $AGENT_STATUS in
-      idle|done) ;;
-      *) emit_b 3 "$(cut_screen "$raw")" ;;   # error or no report yet
-    esac
-    # A list already on screen could be taken for this call's, even if it scrolls out while waiting.
-    [ "$(mcp_parse "$raw" "" | jq -r .reason)" != list_on_screen ] ||
-      fail 1 mcp_unreadable "an MCP list is already on screen, so a new one can't be told from it; nothing was sent" \
-        "$(mcp_unreadable_detail list_on_screen false "$raw")"
-    if [ "$have_prev" = 1 ] && [ "$norm" = "$previous" ]; then break; fi
-    have_prev=1
-    previous=$norm
-    # Leave an interval for another sample, hc send's start check (~4 s) and a read.
-    [ "$((deadline - $(now_ms)))" -ge "$((MCP_SEND_MS + 2 * READ_MS))" ] || emit_b 3 "$(cut_screen "$raw")"
-    nap "$READ_MS" "$deadline"
-    term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
-  done
-  before=$raw
-  # Delivery needs time left for hc send's start check and a read; otherwise nothing is sent (3).
-  [ "$((deadline - $(now_ms)))" -ge "$((MCP_SEND_MS + READ_MS))" ] || emit_b 3 "$(cut_screen "$before")"
-  # Fresh hc get immediately before sending: --if idle when idle, plain send when done.
-  term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
-  case $AGENT_STATUS in
-    blocked) emit_b 5 "$(screen_tail)" ;;
-    working) fail 64 agent_working "agent $(wf agent_name) is working: wait for it to settle first" ;;
-    idle) cond=(--if idle) ;;
-    done) cond=() ;;
-    *) emit_b 3 "$(cut_screen "$before")" ;;
-  esac
-  pre_turn=$B_TURN
-  if ! hcall send --json "${cond[@]}" -- "$B_ADDR" "/mcp verbose"; then
     case $(herr_kind):$HSTATUS in
       blocked:*|*:9) AGENT_STATUS=blocked; emit_b 5 "$(screen_tail)" ;;
+      unavailable:*|*:5)
+        if grep -q 'output has not settled' <<< "$HERR"; then
+          nap "$READ_MS" "$deadline"
+          term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
+          continue
+        fi
+        hc_fail send ;;
       status_mismatch:*|*:10)
         term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
         case $AGENT_STATUS in
@@ -2146,7 +2180,7 @@ cmd_mcp() {
       not_found:*|finished:*|*:3|*:11) AGENT_STATUS=gone; emit_b 4 "$(screen_tail)" ;;
       *) hc_fail send ;;
     esac
-  fi
+  done
   while :; do
     term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
     case $AGENT_STATUS in
@@ -2180,7 +2214,13 @@ cmd_mcp() {
       res=$(mcp_parse "$before" "$raw")
       reason=$(jq -r '.reason // empty' <<< "$res")
       [ -n "$reason" ] || in_time "$deadline" || reason=time_up
-      [ -n "$reason" ] || emit 0 "$(jq -c --argjson r "$res" '{id, agent_name, state} + $r' <<< "$W")"
+      if [ -z "$reason" ]; then
+        if ! mcp_no_secret "$res"; then
+          fail 1 mcp_unreadable "MCP list contains a secret value or redaction data is missing (secret_in_list)" \
+            "$(mcp_unreadable_detail secret_in_list true "$raw")"
+        fi
+        emit 0 "$(jq -c --argjson r "$res" '{id, agent_name, state} + $r' <<< "$W")"
+      fi
     fi
     [ "$((deadline - $(now_ms)))" -ge "$READ_MS" ] ||
       fail 1 mcp_unreadable "no new, complete MCP list above an empty composer within $T ms ($reason)" \
