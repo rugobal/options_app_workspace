@@ -60,17 +60,18 @@
 #   or COOKIE (any case: OPENROUTER_API_KEY, GH_TOKEN). start writes those values to
 #   out/<id>.secrets.json (mode 600, a JSON array of strings), and every screen and free-text status
 #   field (msg, title) in a result has each one replaced with <redacted>, whatever its length.
-#   Other --env values are not secret and are shown. If that file is missing or is not a JSON array
-#   of strings, those texts are replaced whole with "<withheld: redaction data missing>". hc's
-#   state, kind and app are never changed.
+#   Other --env values are not secret and are shown. If that file is missing or is not exactly one
+#   JSON array of strings, those texts are replaced whole with "<withheld: redaction data missing>".
+#   hc's state, kind and app are never changed.
 #   Ready comes from the agent's own status (hc get), in start and in ready: idle or done is ready
 #   (0); blocked is a dialog (5, with the bottom 40 rows of the screen); no such report in time is 3.
 #   A blocked agent gets 3 s to change first, once a call, since keys may just have answered it.
 #   Codex: its "Trust this folder?" reports no status, so with no report, idle or done its screen is
 #   read too. A selected option ("› 1. ...") with a key hint row naming enter below it ("enter
 #   continue · esc back") and no composer row ("›") after it is a dialog (5), once a second read
-#   1 s later still shows it. Codex also works for a moment right after it starts, so it is ready
-#   only once its status has stood for 3 s.
+#   1 s later still shows it. Codex also works for a moment right after it starts and draws a
+#   welcome animation, so it is ready only once its status has stood for 3 s and two raw screen
+#   reads 500 ms apart match (with `[hc] ` note rows dropped).
 # prompt sends --text-file (at most 100000 bytes) to a ready agent and waits for the turn. To an
 #   idle agent it sends with "hc send --if idle" (hc checks and types in one call). To a done agent
 #   (every agent after its first turn) it looks with hc get, then sends plainly. Nothing is sent to
@@ -126,18 +127,18 @@
 #   through every recorded worker after a per-worker hc error, returning all results and exiting 1
 #   if any failed (leaving failed workers closing). This script never closes a space or tab itself
 #   and never kills a terminal without the run's orch.run label and recorded pid.
-# mcp (mode B Codex) sends `/mcp verbose` to a ready Codex worker after two identical screen reads
-#   one read interval apart (250 ms, ignoring boundary `[hc] ` notes and braille-pattern characters
-#   U+2800-U+28FF from Codex's welcome animation), through hc like prompt: `hc send --if idle` when
-#   idle, or an hc get then a plain send when done. It reads the list Codex prints into its
-#   transcript from `hc read`, dropping leading and trailing `[hc] ` note rows (`[hc] incomplete:
-#   ...`, `[hc] only its screen: ...`). No turn opens, and the registry's lifecycle state never
-#   changes.
+# mcp (mode B Codex) sends `/mcp verbose` to a ready Codex worker after two identical raw screen
+#   reads one read interval apart (250 ms, dropping boundary `[hc] ` note rows), through hc like
+#   prompt: `hc send --if idle` when idle, or an hc get then a plain send when done, rechecking for
+#   a dialog and an existing list immediately before each send. It reads the list Codex prints into
+#   its transcript from `hc read`, dropping leading and trailing `[hc] ` note rows (`[hc]
+#   incomplete: ...`, `[hc] only its screen: ...`). No turn opens, and the registry's lifecycle
+#   state never changes.
 #   Refuses before sending, typing nothing: 64 turn_open while a delivered turn is open; 64
 #   agent_working while the agent works; 5 at a dialog (status blocked, or the Codex dialog rule);
-#   3 on error, no status yet, hc send exit 5 (output has not settled) with no time left to retry,
-#   or too little time left to settle, run hc send's start check (~4 s) and read (needs --timeout
-#   5000 or more to send); 4 gone.
+#   3 on error, no status yet, hc send exit 5 (unavailable, "has not settled", "nothing was typed")
+#   with no time left to retry, or too little time left to settle, run hc send's start check (~4 s)
+#   and read (needs --timeout 5000 or more to send); 4 gone.
 #   0: {id, agent_name, state, servers: [{name, environment, status, tools, tool_names}], connected:
 #   {NAME: [TOOL...]}}, tool_names for connected servers only, environment the word Codex prints in a
 #   server row's note (null when none). A 0 needs Codex's own codex_tui connected, and every parsed
@@ -1530,13 +1531,13 @@ SEC_ARGS=()
 sec_args() {  # SEC_ARGS: jq options giving $sec, the current worker's secrets file slurped, or [null] without a valid one
   local f
   f=$(wf secrets)
-  if [ -n "$f" ] && [ -f "$f" ] && jq -e 'type == "array" and all(.[]; type == "string")' "$f" > /dev/null 2>&1; then
+  if [ -n "$f" ] && [ -f "$f" ] && jq -se 'length == 1 and (.[0] | type == "array" and all(.[]; type == "string"))' "$f" > /dev/null 2>&1; then
     SEC_ARGS=(--slurpfile sec "$f")
   else
     SEC_ARGS=(--argjson sec '[null]')
   fi
 }
-RED_JQ='def red: if $sec[0] == null then "<withheld: redaction data missing>"
+RED_JQ='def red: if ($sec | length) != 1 or ($sec[0] | type != "array" or (all(.[]; type == "string") | not)) then "<withheld: redaction data missing>"
   else reduce ($sec[0] | map(select(length > 0)) | unique | sort_by(-length))[] as $v (.; split($v) | join("<redacted>")) end;'
 b_json() {  # b_json [SCREEN] [false]: a mode B worker's state as a result; false: this prompt never reached the send
   sec_args
@@ -1695,22 +1696,29 @@ not_ready_b() {  # not_ready_b [SCREEN]: start or ready ends with 3 (not ready i
 }
 
 startup_settle() {  # startup_settle DEADLINE_MS: ready (0), at a dialog (5), gone (4) or not ready in time (3)
-  local dialog=0 was_dialog text="" g need left
+  local dialog=0 was_dialog have_still=0 was_still still_prev="" raw="" norm="" text="" read_ok g need left
   while :; do
-    # Every pass starts unconfirmed: only a Codex dialog read on the pass right after one confirms it.
-    was_dialog=$dialog dialog=0 text=""
+    # Every pass starts unconfirmed: only a Codex dialog or still screen read on the pass right after one confirms it.
+    was_dialog=$dialog dialog=0 was_still=$have_still have_still=0 text="" read_ok=0
     term_b || gone_b
     [ -n "$(wf session_id)" ] || session_fill
     if [ "$(wf harness)" = codex ] && [[ $AGENT_STATUS =~ ^(unknown|idle|done)$ ]]; then
-      text=$(screen_tail)
-      if codex_dialog "$text"; then
-        # A dialog counts once a read a full second later still shows it: right after keys answer
-        # one, the first read can still show it.
-        if [ "$was_dialog" = 1 ]; then in_time "$1" || not_ready_b "$text"; blocked_b "$text"; fi
-        [ "$(($1 - $(now_ms)))" -ge "$((1000 + READ_MS))" ] || not_ready_b "$text"
-        dialog=1
-        nap 1000 "$1"
-        continue
+      if hcall read "$B_ADDR"; then
+        read_ok=1
+        raw=$HOUT
+        norm=$(strip_hc_notes "$raw")
+        text=$(cut_screen "$raw")
+        if codex_dialog "$norm"; then
+          # A dialog counts once a read a full second later still shows it: right after keys answer
+          # one, the first read can still show it.
+          if [ "$was_dialog" = 1 ]; then in_time "$1" || not_ready_b "$text"; blocked_b "$text"; fi
+          [ "$(($1 - $(now_ms)))" -ge "$((1000 + READ_MS))" ] || not_ready_b "$text"
+          dialog=1
+          nap 1000 "$1"
+          continue
+        fi
+      elif is_not_found || [ "$HSTATUS" = 11 ] || [ "$(herr_kind)" = finished ]; then
+        gone_b
       fi
     fi
     case $AGENT_STATUS in
@@ -1719,12 +1727,26 @@ startup_settle() {  # startup_settle DEADLINE_MS: ready (0), at a dialog (5), go
         case $g in 0) continue ;; 2) not_ready_b ;; *) in_time "$1" || not_ready_b; blocked_b ;; esac ;;
       idle|done)
         if [ "$(wf harness)" != codex ]; then in_time "$1" || not_ready_b; transition ready '{}'; emit_b 0; fi
-        # Codex works for a moment right after it starts: ready once its status has stood for 3 s.
+        # Codex works for a moment right after it starts and draws a welcome animation: ready only
+        # once its status has stood for 3 s and two raw reads 500 ms apart match (with [hc] notes dropped).
         need=$((3000 - ($(now_ms) - B_STATUS_MS)))
-        if [ "$need" -le 0 ]; then in_time "$1" || not_ready_b "$text"; transition ready '{}'; emit_b 0; fi
-        [ "$(($1 - $(now_ms)))" -ge "$((need + READ_MS))" ] || not_ready_b "$text"
-        nap "$need" "$1"
-        continue ;;
+        if [ "$need" -gt 0 ]; then
+          [ "$(($1 - $(now_ms)))" -ge "$((need + 500 + READ_MS))" ] || not_ready_b "$text"
+          nap "$need" "$1"
+          continue
+        fi
+        if [ "$read_ok" = 1 ]; then
+          if [ "$was_still" = 1 ] && [ "$norm" = "$still_prev" ]; then
+            in_time "$1" || not_ready_b "$text"
+            transition ready '{}'
+            emit_b 0
+          fi
+          [ "$(($1 - $(now_ms)))" -ge "$((500 + READ_MS))" ] || not_ready_b "$text"
+          have_still=1
+          still_prev=$norm
+          nap 500 "$1"
+          continue
+        fi ;;
     esac
     left=$(($1 - $(now_ms)))
     [ "$left" -ge 100 ] || not_ready_b "$text"
@@ -2076,27 +2098,27 @@ mcp_unreadable_detail() {  # mcp_unreadable_detail REASON SENT RAW_SCREEN: cut a
   printf '%s' "$cut" | jq -Rsc --arg r "$1" --argjson sent "$2" "${SEC_ARGS[@]}" \
     "$RED_JQ"'{reason: $r, sent: $sent, screen: (if . == "" then "" else red end)}'
 }
-mcp_settle_key() {  # mcp_settle_key TEXT: normalize for the pre-send settle check (ignore boundary [hc] notes and braille U+2800-U+28FF)
-  printf '%s' "$1" | jq -Rsr '
-    split("\n") | map(gsub("[\u2800-\u28ff]"; " ") | sub("\\s+$"; ""))
-    | ([to_entries[] | select(.value != "" and (.value | startswith("[hc] ") | not)) | .key]) as $k
-    | if $k == [] then "" else .[$k[0]:($k[-1] + 1)] | join("\n") end'
-}
 mcp_no_secret() {  # mcp_no_secret RES_JSON: 0 only when redaction data is valid and no parsed string contains a secret
   sec_args
   printf '%s' "$1" | jq -e "${SEC_ARGS[@]}" '
-    $sec[0] != null and (
+    ($sec | length) == 1 and ($sec[0] | type == "array" and all(.[]; type == "string")) and (
       ($sec[0] | map(select(length > 0)) | unique) as $s
       | [.servers[] | .name, (.environment // empty), .status, (.tool_names // [])[]] as $vals
       | (any($vals[]; . as $t | any($s[]; . as $v | ($t | contains($v)))) | not)
     )' > /dev/null 2>&1
+}
+hc_send_unsettled() {  # hc send exited 5 unavailable because terminal output had not settled (nothing typed)
+  [ "$HSTATUS" = 5 ] && jq -e '
+    .error.kind == "unavailable"
+    and ((.error.message // "") | contains("has not settled"))
+    and ((.error.hint // "") | contains("nothing was typed"))' <<< "$HERR" > /dev/null 2>&1
 }
 
 cmd_mcp() {
   require --run "$RUN" --id "$ID"
   setup_run
   parse_timeout 15000
-  local deadline=$(($(now_ms) + T)) have_prev=0 previous="" settle before pre_turn raw res reason="" cond=()
+  local deadline=$(($(now_ms) + T)) have_prev=0 previous="" norm before pre_turn raw res reason="" cond=()
   load_worker
   mode_b_worker
   [ "$(wf harness)" = codex ] || fail 64 usage "mcp is for mode B Codex workers; $ID runs $(wf harness)"
@@ -2105,9 +2127,9 @@ cmd_mcp() {
   if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked)$ ]]; then
     fail 64 turn_open "turn $(wf turn) is still open: wait for it to end first"
   fi
-  # Settle on two identical screen reads 250 ms apart before taking the anchor (ignoring braille animation),
-  # then send `/mcp verbose`. If hc send refuses with exit 5 (output has not settled, nothing typed),
-  # re-settle and retry while the deadline still has room for hc send and a read, else exit 3.
+  # Settle on two identical raw screen reads 250 ms apart (with [hc] notes dropped), recheck dialog
+  # and existing list immediately before each send, and retry confirmed-unsent exit 5 (output has
+  # not settled) while the deadline still has room for hc send and a read; else exit 3.
   while :; do
     have_prev=0 previous=""
     while :; do
@@ -2117,7 +2139,8 @@ cmd_mcp() {
       esac
       mcp_read
       raw=$MCP_TEXT
-      if [[ $AGENT_STATUS =~ ^(unknown|idle|done)$ ]] && codex_dialog "$(strip_hc_notes "$raw")"; then
+      norm=$(strip_hc_notes "$raw")
+      if [[ $AGENT_STATUS =~ ^(unknown|idle|done)$ ]] && codex_dialog "$norm"; then
         AGENT_STATUS=blocked
         emit_b 5 "$(cut_screen "$raw")"
       fi
@@ -2129,40 +2152,54 @@ cmd_mcp() {
       [ "$(mcp_parse "$raw" "" | jq -r .reason)" != list_on_screen ] ||
         fail 1 mcp_unreadable "an MCP list is already on screen, so a new one can't be told from it; nothing was sent" \
           "$(mcp_unreadable_detail list_on_screen false "$raw")"
-      settle=$(mcp_settle_key "$raw")
-      if [ "$have_prev" = 1 ] && [ "$settle" = "$previous" ]; then break; fi
+      if [ "$have_prev" = 1 ] && [ "$norm" = "$previous" ]; then break; fi
       have_prev=1
-      previous=$settle
+      previous=$norm
       # Leave an interval for another sample, hc send's start check (~4 s) and a read.
       [ "$((deadline - $(now_ms)))" -ge "$((MCP_SEND_MS + 2 * READ_MS))" ] || emit_b 3 "$(cut_screen "$raw")"
       nap "$READ_MS" "$deadline"
       term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
     done
-    before=$raw
-    # Delivery needs time left for hc send's start check and a read; otherwise nothing is sent (3).
-    [ "$((deadline - $(now_ms)))" -ge "$((MCP_SEND_MS + READ_MS))" ] || emit_b 3 "$(cut_screen "$before")"
-    # Fresh hc get immediately before sending: --if idle when idle, plain send when done.
+    # Fresh hc get and screen read immediately before sending: recheck dialog, list and anchor.
     term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
     case $AGENT_STATUS in
       blocked) emit_b 5 "$(screen_tail)" ;;
       working) fail 64 agent_working "agent $(wf agent_name) is working: wait for it to settle first" ;;
       idle) cond=(--if idle) ;;
       done) cond=() ;;
-      *) emit_b 3 "$(cut_screen "$before")" ;;
+      *) emit_b 3 "$(cut_screen "$raw")" ;;
     esac
+    mcp_read
+    raw=$MCP_TEXT
+    norm=$(strip_hc_notes "$raw")
+    if codex_dialog "$norm"; then
+      AGENT_STATUS=blocked
+      emit_b 5 "$(cut_screen "$raw")"
+    fi
+    [ "$(mcp_parse "$raw" "" | jq -r .reason)" != list_on_screen ] ||
+      fail 1 mcp_unreadable "an MCP list is already on screen, so a new one can't be told from it; nothing was sent" \
+        "$(mcp_unreadable_detail list_on_screen false "$raw")"
+    if [ "$norm" != "$previous" ]; then
+      # Screen moved between settle and send: re-settle before typing anything.
+      [ "$((deadline - $(now_ms)))" -ge "$((MCP_SEND_MS + 2 * READ_MS))" ] || emit_b 3 "$(cut_screen "$raw")"
+      nap "$READ_MS" "$deadline"
+      term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
+      continue
+    fi
+    before=$raw
+    # Delivery needs time left for hc send's start check and a read; otherwise nothing is sent (3).
+    [ "$((deadline - $(now_ms)))" -ge "$((MCP_SEND_MS + READ_MS))" ] || emit_b 3 "$(cut_screen "$before")"
     pre_turn=$B_TURN
     if hcall send --json "${cond[@]}" -- "$B_ADDR" "/mcp verbose"; then
       break
     fi
+    if hc_send_unsettled; then
+      nap "$READ_MS" "$deadline"
+      term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
+      continue
+    fi
     case $(herr_kind):$HSTATUS in
       blocked:*|*:9) AGENT_STATUS=blocked; emit_b 5 "$(screen_tail)" ;;
-      unavailable:*|*:5)
-        if grep -q 'output has not settled' <<< "$HERR"; then
-          nap "$READ_MS" "$deadline"
-          term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
-          continue
-        fi
-        hc_fail send ;;
       status_mismatch:*|*:10)
         term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
         case $AGENT_STATUS in

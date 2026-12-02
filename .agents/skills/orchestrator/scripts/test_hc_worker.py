@@ -99,9 +99,11 @@ case ${FAKE_START:-idle} in
     if [ -n "${FAKE_MCP_ANIM:-}" ]; then
       (
         frames=('⠁ ⠂' '⠄ ⠈' '⠐ ⠠' '⡀ ⢀' '⠋ ⠙' '⠹ ⠸' '⠼ ⠴' '⠦ ⠧')
+        limit=55
+        [ "${FAKE_MCP_ANIM}" != dialog ] || limit=45
         i=0
-        # Draw changing braille dots for ~5.5 s (~2.2 s past Codex start's 3 s settle).
-        while [ "$i" -lt 55 ]; do
+        # Draw changing braille dots past Codex start's 3 s status-standing period.
+        while [ "$i" -lt "$limit" ]; do
           f1=${frames[$((i % ${#frames[@]}))]}
           f2=${frames[$(((i + 3) % ${#frames[@]}))]}
           printf '\033[3;1H› %s  \n  %s  ? for shortcuts\n' "$f1" "$f2"
@@ -109,6 +111,9 @@ case ${FAKE_START:-idle} in
           printf '%s\n' "$i" > "$dir/anim_frames"
           sleep 0.1
         done
+        if [ "${FAKE_MCP_ANIM}" = dialog ]; then
+          printf '\033[H\033[2J  Trust this folder?\n\n› 1. Trust and continue\n  2. Open restricted\n\n  Press enter to continue\n'
+        fi
         : > "$dir/anim_done"
       ) &
       anim_pid=$!
@@ -1763,44 +1768,70 @@ class HcWorkerTest(unittest.TestCase):
         self.assertNotIn('codex_tui', json.dumps(res2))
         self.assertEqual(self.worker(run_dir, 'M5-2'), reg2)
 
+        # Two JSON documents in out/<id>.secrets.json ([] followed by a second array) is invalid:
+        # screen is withheld and mcp returns 1 secret_in_list.
+        rc, data3, _, _ = self.start_agent(
+            run_dir, cond, 'M5-3', kind='codex', extra=('--env', 'FAKE_MCP=ok'),
+        )
+        self.assertEqual(rc, 0, data3)
+        reg3 = self.worker(run_dir, 'M5-3')
+        (run_dir / 'out' / 'M5-3.secrets.json').write_text('[]\n["codex_tui_read"]\n')
+
+        rc, res3 = self.run_script('mcp', '--run', str(run_dir), '--id', 'M5-3', conductor=cond, timeout=30)
+        self.assertEqual(rc, 1, res3)
+        self.assertEqual(res3['error']['code'], 'mcp_unreadable')
+        detail3 = res3['error']['detail']
+        self.assertEqual(detail3['reason'], 'secret_in_list')
+        self.assertIs(detail3['sent'], True)
+        self.assertEqual(detail3['screen'], '<withheld: redaction data missing>')
+        self.assertNotIn('codex_tui', json.dumps(res3))
+        self.assertEqual(self.worker(run_dir, 'M5-3'), reg3)
+
     def test_30_mcp_braille_welcome_animation(self):
         cond = self.start_fake_terminal('cond-m30')
         run_dir = self.make_run('mcpanim')
 
-        # Fake Codex redraws changing braille-pattern characters (U+2800-U+28FF) over its composer
-        # rows for about 2 s after start.
+        # Fake Codex redraws changing braille-pattern characters for ~5.5 s.
+        # start must return 0 only after the animation stops and two raw reads 500 ms apart match.
+        t0 = time.monotonic()
         rc, data, fake_dir, _ = self.start_agent(
             run_dir, cond, 'M6-1', kind='codex',
             extra=('--env', 'FAKE_MCP=ok', '--env', 'FAKE_MCP_ANIM=1'),
         )
+        elapsed = time.monotonic() - t0
         self.assertEqual(rc, 0, data)
+        self.assertTrue((fake_dir / 'anim_done').exists(), f'start returned before animation stopped ({elapsed:.2f}s)')
+        self.assertGreaterEqual(elapsed, 5.5)
         reg = self.worker(run_dir, 'M6-1')
-        frames_file = fake_dir / 'anim_frames'
-        frames_before = int(frames_file.read_text().strip()) if frames_file.exists() else 0
 
-        # Record whether mcp settled and invoked hc send while the braille animation was still active.
-        timing_file = fake_dir / 'send_timing'
-        done_file = fake_dir / 'anim_done'
-        wrap_send = self.make_hc_wrapper(
-            run_dir,
-            'anim-send-timing',
-            f'if [ "${{1:-}}" = send ] && [ ! -e {str(timing_file)!r} ]; then\n'
-            f'  if [ -e {str(done_file)!r} ]; then echo after > {str(timing_file)!r}; else echo during > {str(timing_file)!r}; fi\n'
-            'fi\n'
-            'exec "$REAL_HC" "$@"\n',
-        )
-
-        # Calling mcp immediately with its default timeout ignores the braille animation and succeeds.
-        rc, res = self.run_script(
-            'mcp', '--run', str(run_dir), '--id', 'M6-1',
-            conductor=cond, timeout=30, env_extra=wrap_send,
-        )
+        # mcp then succeeds with exactly one /mcp verbose received.
+        rc, res = self.run_script('mcp', '--run', str(run_dir), '--id', 'M6-1', conductor=cond, timeout=30)
         self.assertEqual(rc, 0, res)
         self.assertEqual(res['connected'], {'codex_tui': ['codex_tui_list', 'codex_tui_read']})
+        self.assertEqual(self.received_lines(fake_dir), ['/mcp verbose'])
         self.assertEqual(self.worker(run_dir, 'M6-1'), reg)
-        self.assertEqual(timing_file.read_text().strip(), 'during')
-        frames_after = int(frames_file.read_text().strip()) if frames_file.exists() else 0
-        self.assertGreater(frames_after, frames_before)
+
+    def test_31_codex_animation_into_screen_only_dialog(self):
+        cond = self.start_fake_terminal('cond-m31')
+        run_dir = self.make_run('mcpanimdlg')
+
+        # Fake Codex animates past 3 s while reporting idle, then draws a screen-only dialog keeping status idle.
+        # start must wait through the animation, detect the dialog and exit 5; mcp must type nothing.
+        rc, data, fake_dir, _ = self.start_agent(
+            run_dir, cond, 'M7-1', kind='codex',
+            extra=('--env', 'FAKE_MCP=ok', '--env', 'FAKE_MCP_ANIM=dialog'),
+        )
+        self.assertEqual(rc, 5, data)
+        self.assertEqual(data['state'], 'blocked')
+        self.assertIn('Trust this folder?', data['screen'])
+        reg = self.worker(run_dir, 'M7-1')
+
+        rc, res = self.run_script('mcp', '--run', str(run_dir), '--id', 'M7-1', conductor=cond, timeout=30)
+        self.assertEqual(rc, 5, res)
+        self.assertEqual(res['agent_status'], 'blocked')
+        self.assertIn('Trust this folder?', res['screen'])
+        self.assertEqual(self.received_lines(fake_dir), [])
+        self.assertEqual(self.worker(run_dir, 'M7-1'), reg)
 
 
 if __name__ == '__main__':
