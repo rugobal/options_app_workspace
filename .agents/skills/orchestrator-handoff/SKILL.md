@@ -29,7 +29,7 @@ Done when: one trigger holds. Step 2 reaches the clean point.
 
 Dispatch nothing new. Let background-route workers finish. Leave running workers in herdr-core and Herdr tabs for the next session. Check and integrate every result already in as orchestrator §6 says. A task their integration unblocks stays planned in the ledger, for the next session.
 
-Finish draining once every background-route worker has finished, you have checked every result already in, and the accepted work is integrated.
+Done when: every background-route worker has finished, you have checked every result already in, and the accepted work is integrated.
 
 ## 3. Write the handover
 
@@ -64,9 +64,9 @@ Write `.scratch/orchestrator/next-session-prompt.md`:
   - `finished` (mode A) or `reported` (mode B): collect and check the result (orchestrator §6);
   - `running` (mode A) or `working` (mode B): a fresh background `wait`;
   - `starting` (mode A): its launch never finished; when `live` shows `supervisor_alive` true or an `exit_record`, the worker started, so a fresh `wait`; else `close` it and rerun;
-  - For `starting` or `ready` in mode B before the first prompt, run `ready`. On 0 finish any outstanding Codex MCP check, then send the first `prompt`. Use the pass recorded for this worker. If an earlier hc check might have sent its command without a verified result, close the worker and check a fresh attempt.
-  - For `blocked` in mode B, use `ready` if `turn` is 0 or the last prompt was refused (`delivered: false`). Otherwise use `wait` for the open turn. On 5 read `screen` and answer the dialog as §4 directs or leave it to the user. After an answer, resume the same wait for a delivered turn. For a refused prompt, send it again after readiness and any outstanding first-prompt MCP check.
-  - For `settled` in mode B, read the screen and prompt for the missing work. An hc agent still in error needs the stall rule in §5.
+  - For `starting` or `ready` in mode B, run `ready` before the first prompt or after a refused prompt (`delivered: false`). Once `ready` exits 0, send the first `prompt` at turn 0 after any required Codex MCP check, or resend the refused follow-up at a later turn. Use a pass already recorded for this worker. If an earlier hc check might have sent its command without a verified result, close the worker and check a fresh attempt.
+  - For `blocked` in mode B, use `ready` if `turn` is 0 or the last prompt was refused (`delivered: false`). Otherwise use `wait` for the open turn. On 5 read the returned `screen` and answer the dialog as §4 directs or leave it to the user. After an answer, repeat the same `ready` or `wait`. When `ready` exits 0, send the first prompt at turn 0 after any outstanding Codex MCP check, or resend the refused follow-up.
+  - For `settled` in mode B on herdr-core, read `live.status.state` from the worker's `status` result. If it is `error`, follow §5's stall rule. Otherwise use the handover and the state of the checkout to `prompt` again with what remains. Never run `hc read` directly on a worker. It bypasses the script's ownership check and secret redaction. On Herdr, `prompt` again with what remains.
   - `stopped`, `lost` or `gone`: a stall (orchestrator §5);
   - `closing`: an earlier `close` failed or was cut short; `close` it again, then as `closed`;
   - `closed`, or missing from the registry: the attempt ended before its result was read; read what its log or report holds, else rerun it as the next attempt.
