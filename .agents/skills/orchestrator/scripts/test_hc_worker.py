@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,20 @@ def proc_alive(pid: int) -> bool:
         return False
     fields = text[rparen + 2:].split()
     return bool(fields) and fields[0] != 'Z'
+
+
+def proc_start(pid: int):
+    """Return process start time (field 22 of /proc/pid/stat) or None."""
+    stat = Path(f'/proc/{pid}/stat')
+    try:
+        text = stat.read_text()
+    except OSError:
+        return None
+    rparen = text.rfind(')')
+    if rparen < 0:
+        return None
+    fields = text[rparen + 2:].split()
+    return fields[19] if len(fields) > 19 else None
 
 
 def pgid_alive(pgid: int) -> bool:
@@ -118,10 +133,12 @@ class HcWorkerTest(unittest.TestCase):
         p.write_text(body)
         return p
 
-    def run_script(self, *args, conductor=None, timeout=30):
+    def run_script(self, *args, conductor=None, timeout=30, env_extra=None):
         env = self.base_env.copy()
         if conductor is not None:
             env['HC_TERMINAL_ID'] = conductor
+        if env_extra:
+            env.update(env_extra)
         res = subprocess.run([str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=timeout)
         self.assertEqual(res.stderr, '', f'unexpected stderr for {args}: {res.stderr!r}')
         lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
@@ -129,6 +146,15 @@ class HcWorkerTest(unittest.TestCase):
         data = json.loads(lines[0])
         self.assertEqual(data.get('ok'), res.returncode == 0, f'ok mismatch: rc={res.returncode} data={data}')
         return res.returncode, data
+
+    def make_hc_wrapper(self, run_dir, name, body):
+        bin_dir = run_dir / f'bin-{name}'
+        bin_dir.mkdir(exist_ok=True)
+        real_hc = shutil.which('hc')
+        wrapper = bin_dir / 'hc'
+        wrapper.write_text(f'#!/usr/bin/env bash\nREAL_HC={real_hc!r}\n{body}')
+        wrapper.chmod(0o755)
+        return {'PATH': f'{bin_dir}:{self.base_env["PATH"]}'}
 
     def test_01_no_terminal_and_mode_b_not_built(self):
         rc, data = self.run_script('status', '--run', str(self.tmp), conductor=None)
@@ -386,7 +412,10 @@ class HcWorkerTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertTrue(det_file.exists() and det_file.read_text().strip(), 'detached child did not start')
         det_pid = int(det_file.read_text().strip())
-        self.addCleanup(lambda: os.kill(det_pid, 9) if proc_alive(det_pid) else None)
+        det_start = proc_start(det_pid)
+        self.addCleanup(
+            lambda: os.kill(det_pid, 9) if det_start and proc_start(det_pid) == det_start and proc_alive(det_pid) else None
+        )
         self.assertTrue(pgid_alive(pgid))
         self.assertTrue(proc_alive(det_pid))
 
@@ -474,6 +503,287 @@ class HcWorkerTest(unittest.TestCase):
         t2 = self.hc_json('get', '--json', pane2)
         self.assertEqual(t2['state'], 'live')
         self.assertEqual(t2['pid'], pid2)
+
+    def test_08_hc_error_exit_code_in_detail(self):
+        run_dir = self.make_run('hcerr')
+        cmd = self.write_cmd(run_dir, 'w', 'exit 0\n')
+
+        # Missing conductor makes hc get fail with real exit code 3 (not_found).
+        rc, data = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'E1-1', '--label', 'E1 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor='t9999',
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(data['error']['code'], 'hc_error')
+        self.assertIn('exit 3', data['error']['message'])
+        self.assertEqual(data['error']['detail']['exit_code'], 3)
+        self.assertEqual(data['error']['detail']['error']['kind'], 'not_found')
+
+        # status on a worker whose terminal was removed still succeeds (hlook catches exit 3).
+        cond = self.start_fake_terminal('cond-hcerr', {'herdr.space': 'sp-hcerr'})
+        rc, w = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'E2-1', '--label', 'E2 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+        self.assertEqual(rc, 0)
+        self.cleanup_terminal(w['pane_id'])
+        rc, st = self.run_script('status', '--run', str(run_dir), '--id', 'E2-1', conductor=cond)
+        self.assertEqual(rc, 0)
+        self.assertIs(st['workers'][0]['live']['pane_present'], False)
+
+    def test_09_log_osc_stripped_keeps_raw_log_and_tab_done(self):
+        cond = self.start_fake_terminal('cond-osc', {'herdr.space': 'sp-osc'})
+        run_dir = self.make_run('osc')
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+        cmd = self.write_cmd(
+            run_dir,
+            'osc',
+            r"printf 'before\033]7501;state=blocked:kind=question:msg=ZmFrZQ==\033\\after\n'" '\n'
+            r"printf 'bell\033]7501;state=error\007tail\n'" '\n'
+            'sleep 0.8\n'
+            'exit 0\n',
+        )
+
+        rc, w = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'OSC1-1', '--label', 'OSC1 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc, 0)
+        pane = w['pane_id']
+
+        # Poll while running to verify the tab never flips to blocked or error.
+        seen_states = set()
+        for _ in range(6):
+            st = self.hc_json('get', '--json', pane)['status']
+            if st:
+                seen_states.add(st['state'])
+            time.sleep(0.1)
+        self.assertNotIn('blocked', seen_states)
+        self.assertNotIn('error', seen_states)
+
+        rc, waited = self.run_script('wait', '--run', str(run_dir), '--id', 'OSC1-1', '--timeout', '15000', conductor=cond)
+        self.assertEqual(rc, 0)
+        self.assertEqual(waited['exit_code'], 0)
+
+        term = self.hc_json('get', '--json', pane)
+        self.assertEqual(term['state'], 'live')
+        self.assertEqual(term['status']['state'], 'done')
+        self.assertEqual(term['status']['msg'], 'OSC1 plain: exit 0')
+
+        # Raw log on disk keeps the original OSC bytes untouched.
+        raw_log = Path(w['out_log']).read_bytes()
+        self.assertIn(b'\x1b]7501;state=blocked:kind=question:msg=ZmFrZQ==\x1b\\', raw_log)
+        self.assertIn(b'\x1b]7501;state=error\x07', raw_log)
+
+    def test_10_state_fails_state_not_shown_when_unconfirmed(self):
+        cond = self.start_fake_terminal('cond-sns', {'herdr.space': 'sp-sns'})
+        run_dir = self.make_run('statens')
+        cmd = self.write_cmd(run_dir, 'w', 'sleep 60\n')
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+
+        rc, w = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'SN1-1', '--label', 'SN1 claude',
+            '--cwd', str(run_dir), '--harness', 'claude', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc, 0)
+        runner_pid = w['terminal_pid']
+        runner_start = proc_start(runner_pid)
+
+        rc, res = self.run_script(
+            'state', '--run', str(run_dir), '--id', 'SN1-1', '--state', 'blocked', '--message', '7',
+            conductor=cond,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(res['shown']['state'], 'blocked')
+
+        # Freeze the runner so it stays live but cannot apply the next mark.
+        self.addCleanup(
+            lambda: os.kill(runner_pid, signal.SIGCONT)
+            if runner_start and proc_start(runner_pid) == runner_start else None
+        )
+        os.kill(runner_pid, signal.SIGSTOP)
+        try:
+            rc, err = self.run_script(
+                'state', '--run', str(run_dir), '--id', 'SN1-1', '--state', 'working', '--message', 'checking',
+                conductor=cond,
+            )
+        finally:
+            os.kill(runner_pid, signal.SIGCONT)
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(err['error']['code'], 'state_not_shown')
+
+        reg = json.loads((run_dir / 'workers.json').read_text())
+        self.assertEqual(reg['workers'][0]['shown']['state'], 'blocked')
+        self.assertEqual(reg['workers'][0]['shown']['message'], '7')
+
+    def test_11_other_session_rejected_before_hc_or_process_action(self):
+        cond = self.start_fake_terminal('cond-sess', {'herdr.space': 'sp-sess'})
+        run_dir = self.make_run('session')
+        cmd = self.write_cmd(run_dir, 'w', 'sleep 60\n')
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+
+        rc, w = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'SE1-1', '--label', 'SE1 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc, 0)
+        reg = json.loads((run_dir / 'workers.json').read_text())
+        self.assertEqual(reg['session'], self.session)
+
+        other_env = {'HC_SESSION': f'{self.session}-other'}
+        for argv in (
+            ('status', '--run', str(run_dir)),
+            ('close', '--run', str(run_dir), '--id', 'SE1-1'),
+            ('close', '--run', str(run_dir), '--all'),
+            ('launch', '--run', str(run_dir), '--id', 'SE1-2', '--label', 'SE2', '--cwd', str(run_dir),
+             '--harness', 'plain', '--cmd-file', str(cmd)),
+        ):
+            with self.subTest(cmd=argv[0]):
+                rc_o, data_o = self.run_script(*argv, conductor=cond, env_extra=other_env)
+                self.assertEqual(rc_o, 64)
+                self.assertEqual(data_o['error']['code'], 'other_session')
+
+        # Original worker terminal and process group are completely untouched.
+        self.assertEqual(self.hc_json('get', '--json', w['pane_id'])['state'], 'live')
+        self.assertTrue(pgid_alive(w['pgid']))
+
+    def test_12_close_all_continues_after_per_worker_hc_error(self):
+        cond = self.start_fake_terminal('cond-ca', {'herdr.space': 'sp-ca'})
+        run_dir = self.make_run('closeall')
+        cmd = self.write_cmd(run_dir, 'w', 'sleep 60\n')
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+
+        rc1, w1 = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'CA1-1', '--label', 'CA1 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        rc2, w2 = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'CA2-1', '--label', 'CA2 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        pane1, pane2 = w1['pane_id'], w2['pane_id']
+
+        wrap_env = self.make_hc_wrapper(
+            run_dir,
+            'killfail',
+            f'if [ "${{1:-}}" = kill ] && [ "${{3:-}}" = {pane1!r} ]; then\n'
+            '  printf \'%s\\n\' \'{"error":{"kind":"transient","message":"injected kill error"}}\' >&2\n'
+            '  exit 7\n'
+            'fi\n'
+            'exec "$REAL_HC" "$@"\n',
+        )
+
+        rc, res = self.run_script('close', '--run', str(run_dir), '--all', conductor=cond, env_extra=wrap_env)
+        self.assertEqual(rc, 1)
+        by_id = {item['id']: item for item in res['workers']}
+        self.assertEqual(set(by_id), {'CA1-1', 'CA2-1'})
+        self.assertEqual(by_id['CA1-1']['state'], 'closing')
+        self.assertEqual(by_id['CA1-1']['error']['detail']['exit_code'], 7)
+        self.assertEqual(by_id['CA2-1']['state'], 'closed')
+        self.assertIs(by_id['CA2-1']['pane_closed'], True)
+        self.assertEqual(self.hc('get', '--json', pane2, check=False).returncode, 3)
+
+        # Retrying close --all with real hc closes CA1-1 cleanly.
+        rc_retry, retry = self.run_script('close', '--run', str(run_dir), '--all', conductor=cond)
+        self.assertEqual(rc_retry, 0)
+        by_id = {item['id']: item for item in retry['workers']}
+        self.assertEqual(by_id['CA1-1']['state'], 'closed')
+        self.assertIs(by_id['CA1-1']['pane_closed'], True)
+        self.assertIs(by_id['CA2-1']['already_closed'], True)
+        self.assertEqual(self.hc('get', '--json', pane1, check=False).returncode, 3)
+
+    def test_13_partial_launch_cleanup_and_bounded_startup_error(self):
+        cond = self.start_fake_terminal('cond-pl', {'herdr.space': 'sp-pl'})
+        run_dir = self.make_run('partial')
+        cmd = self.write_cmd(run_dir, 'w', 'sleep 60\n')
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+
+        # Case A: hc run creates the terminal, then exits 1 without printing an address.
+        wrap_save_fail = self.make_hc_wrapper(
+            run_dir,
+            'savefail',
+            'if [ "${1:-}" = run ]; then\n'
+            '  "$REAL_HC" "$@" > /dev/null 2>&1 || true\n'
+            '  printf \'%s\\n\' \'{"error":{"kind":"registry_save","message":"simulated save failure"}}\' >&2\n'
+            '  exit 1\n'
+            'fi\n'
+            'exec "$REAL_HC" "$@"\n',
+        )
+        rc, err = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'PL1-1', '--label', 'PL1 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+            env_extra=wrap_save_fail,
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(err['error']['code'], 'hc_error')
+
+        reg = json.loads((run_dir / 'workers.json').read_text())
+        self.assertEqual(reg['conductor'], cond)
+        self.assertEqual(reg['session'], self.session)
+        self.assertEqual(reg['space'], 'sp-pl')
+        self.assertEqual(self.hc_json('get', '--json', cond)['labels'].get('herdr.pinned'), '1')
+        w0 = reg['workers'][0]
+        self.assertEqual(w0['id'], 'PL1-1')
+        self.assertEqual(w0['state'], 'closed')
+        self.assertTrue(w0.get('error'))
+        # Orphaned terminal created by hc run was found by agent_name, killed and removed.
+        self.assertEqual(self.hc('get', '--json', w0['agent_name'], check=False).returncode, 3)
+
+        # Retry with next attempt reuses the recorded space.
+        rc2, w2 = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'PL1-2', '--label', 'PL1 retry',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(w2['space'], reg['space'])
+
+        # Case B: runner fails to write .started -> bounded structured startup error with supervisor_log, no screen/token.
+        wrap_no_start = self.make_hc_wrapper(
+            run_dir,
+            'nostart',
+            'if [ "${1:-}" = run ]; then\n'
+            '  args=()\n'
+            '  while [ $# -gt 0 ]; do\n'
+            '    if [ "$1" = "--" ]; then args+=("--" "bash" "-c" "echo SECRET_SCREEN_LINE; sleep 60"); break; fi\n'
+            '    args+=("$1"); shift\n'
+            '  done\n'
+            '  exec "$REAL_HC" "${args[@]}"\n'
+            'fi\n'
+            'exec "$REAL_HC" "$@"\n',
+        )
+        rc3, err3 = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'PL2-1', '--label', 'PL2 nostart',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+            env_extra=wrap_no_start,
+            timeout=35,
+        )
+        self.assertEqual(rc3, 1)
+        self.assertEqual(err3['error']['code'], 'runner_not_started')
+        detail = err3['error']['detail']
+        self.assertIsInstance(detail, dict)
+        self.assertEqual(detail['supervisor_log'], str((run_dir / 'out' / 'PL2-1.sup.log').resolve()))
+        self.assertNotIn('screen', detail)
+        reg_after = json.loads((run_dir / 'workers.json').read_text())
+        pl2 = next(x for x in reg_after['workers'] if x['id'] == 'PL2-1')
+        err_text = json.dumps(err3)
+        self.assertNotIn('SECRET_SCREEN_LINE', err_text)
+        self.assertNotIn(pl2['token'], err_text)
+        self.assertEqual(pl2['state'], 'closed')
+        self.assertEqual(self.hc('get', '--json', pl2['agent_name'], check=False).returncode, 3)
 
 
 if __name__ == '__main__':
