@@ -45,37 +45,52 @@
 #   (a program's status clears when it exits).
 # start (mode B) starts an interactive agent as its terminal's own program. The terminal runs
 #   out/<id>.launch.sh (mode 600: it can hold secrets), which exports each --env item, unsets
-#   HC_TERMINAL_ID, and execs the kind's program (claude, codex, pi or agy, found on the PATH the
-#   --env items leave) with the args file as argv. An args file holds one argument per line, passed
+#   HC_TERMINAL_ID, HC_TERMINAL_SOCKET and HC_SOCKET, and execs the kind's program (claude, codex,
+#   pi or agy, found on the PATH the --env items leave) with the args file as argv.
+#   The guard: the launcher also exports HC_SESSION=orch-worker-guard, unless --env gives
+#   HC_SESSION, so a bare hc run by the worker reaches a throwaway core, never the conductor's. That
+#   core may start if a worker runs hc; the conductor stops it at the end of the run, under that
+#   session. --env may not set HC_SCOPE, HC_TERMINAL_ID, HC_TERMINAL_SOCKET or HC_SOCKET (64
+#   env_reserved, nothing reserved): close finds what the agent detached by hc's own HC_SCOPE. An args file holds one argument per line, passed
 #   as is: each line is exactly the characters the agent receives (no shell quoting or expansion;
 #   quotes stay); empty lines are skipped. Codex gets --no-daemon first, so its commands run inside
-#   hc. --env values never go on hc's command line or into this script's JSON. start creates the
-#   report's folder.
+#   hc. --env values never go on hc's command line or into this script's JSON: a usage error names
+#   an item by its key only, and every screen and status text in a result has each value of 6
+#   characters or more replaced with <redacted> (read back from the launcher). --env KEY=VALUE and
+#   --env=KEY=VALUE both work. start creates the report's folder.
 #   Ready comes from the agent's own status (hc get), in start and in ready: idle or done is ready
 #   (0); blocked is a dialog (5, with the bottom 40 rows of the screen); no such report in time is 3.
 #   A blocked agent gets 3 s to change first, once a call, since keys may just have answered it.
 #   Codex: its "Trust this folder?" reports no status, so with no report, idle or done its screen is
-#   read too. An option list with one option selected above a key line naming enter or esc is a
-#   dialog (5) once a second read 1 s later still shows it. Codex also works for a moment right
-#   after it starts, so it is ready only once its status has stood for 3 s.
+#   read too. A selected option ("› 1. ...") with a key hint row naming enter below it ("enter
+#   continue · esc back") and no composer row ("›") after it is a dialog (5), once a second read
+#   1 s later still shows it. Codex also works for a moment right after it starts, so it is ready
+#   only once its status has stood for 3 s.
 # prompt sends --text-file (at most 100000 bytes) to a ready agent and waits for the turn. To an
 #   idle agent it sends with "hc send --if idle" (hc checks and types in one call). To a done agent
 #   (every agent after its first turn) it looks with hc get, then sends plainly. Nothing is sent to
 #   an agent that is blocked (5), or working, in error or silent (3); for Codex a dialog on screen
 #   is 5. hc's own refusals count the same: blocked (exit 9) is 5, a status mismatch (exit 10) is 3.
-#   All of these say delivered false. A refused prompt opens no turn, and wait refuses until one is
-#   delivered (ready, then the same prompt again), except that a turn already open stays open for
-#   wait. hc holds a send while a person is mid-draft, for up to about 90 s inside --timeout, and
+#   All of these say delivered false and report_ready false, as does a prompt to an agent that is
+#   gone (4). A refused prompt opens no turn, and wait refuses until one is delivered (ready, then
+#   the same prompt again).
+#   One open turn at a time: a delivered turn stays open until wait resolves it (0, 6 or 4), also
+#   after a prompt or wait that ended in 3 or 5 with delivered true. Until then prompt is 64
+#   turn_open with delivered false, sends nothing, and leaves the turn, its hc counter and its
+#   report snapshot alone: wait is the way on. hc holds a send while a person is mid-draft, for up to about 90 s inside --timeout, and
 #   then types it after the draft: the hold delays the prompt, it does not protect it.
 #   The turn: hc counts a turn each time the agent's status leaves working. The turn is done (0)
-#   when the count has passed its value at the send, the agent is not working, and the --report file
-#   was written since the send. Blocked mid-turn is 5 with delivered true: answer with keys, then
+#   when the count has passed its value at the send, the agent is not working, and the --report
+#   file, a non-empty regular file (a symlink to one counts), was written since the send. Blocked mid-turn is 5 with delivered true: answer with keys, then
 #   wait. A turn that ended without the report is not final at once, because an agent can end its
 #   turn while a command runs in the background and start a new turn when it ends (Antigravity
 #   does). It gets --grace (default 300000 ms), counted from the later of the send and the agent's
 #   last status change, and again from every look (one a second) that finds a background task in the
-#   bottom five rows of its screen (BG_TASK_RE: Antigravity's "1 task(s)"). Working again within the
-#   grace continues the wait; the grace passing with the agent not working is 6, with the screen.
+#   bottom five rows of its screen (BG_TASK_RE: Antigravity's "1 task(s)"). Such a task holds the
+#   turn open whatever the grace, --grace 0 included. Working again within the grace continues the
+#   wait; the grace passing with the agent not working and no such task on screen is 6, with the
+#   screen. An agent in error after the grace is a 6 too, with agent_status "error": the conductor
+#   reads the screen and decides.
 #   --timeout running out first is 3 with delivered true: wait again.
 # wait (mode B) follows the delivered turn the same way, with its own --timeout and --grace.
 # keys presses keys (hc key names: enter, esc, down, ctrl+c...) in a mode B agent's terminal, to
@@ -165,7 +180,11 @@
 # - Mode B: a footer that matches BG_TASK_RE while nothing runs holds a report-less turn open until
 #   --timeout (3), never to a wrong 0. Only Antigravity's wording has been seen; an agent that words
 #   its background tasks another way gets the plain grace.
-# - Mode B: out/<id>.launch.sh keeps the --env values on disk (mode 600) after close.
+# - Mode B: out/<id>.launch.sh keeps the --env values on disk (mode 600) after close. A value under
+#   6 characters, or one the screen wraps or cuts, is not redacted.
+# - Mode B: the Codex rollout fallback searches the conductor's CODEX_HOME. A Codex worker started
+#   with its own CODEX_HOME (--env) is not found there, and another Codex worker's rollout in the
+#   same checkout can be taken for its own.
 #
 # Every call prints exactly one JSON object on stdout; "ok" is true exactly when the exit status is 0.
 # Exit status:
@@ -184,8 +203,8 @@
 #   6  mode B agent ended its turn without writing this turn's report, and the grace has passed.
 #   7  mode A worker lost: its supervisor died without an exit record; the exit code is unknown.
 #   64 usage error, unknown or duplicate id, closed worker, a wait after an undelivered prompt, a
-#      prompt at a dialog of a turn still open (turn_open), foreign registry, other_session, or
-#      not_built (mcp).
+#      prompt while a delivered turn is still open (turn_open), an --env item hc owns
+#      (env_reserved), foreign registry, other_session, or not_built (mcp).
 set -Eeuo pipefail
 
 CONDUCTOR=${HC_TERMINAL_ID:-}
@@ -349,9 +368,10 @@ ENVS=()
 while [ $# -gt 0 ]; do
   case $1 in
     --all) ALL=1; shift; continue ;;
+    --env=*) ENVS+=("${1#--env=}"); shift; continue ;;
     --run|--id|--label|--cwd|--harness|--cmd-file|--kind|--args-file|--report|--text-file|--timeout|--state|--message|--workspace-label|--env|--keys|--grace)
       [ $# -ge 2 ] || fail 64 usage "$1 needs a value" ;;
-    *) fail 64 usage "unknown argument: $1" ;;
+    *) fail 64 usage "unknown argument: ${1%%=*}" ;;   # never what follows an "=": it can be a secret
   esac
   case $1 in
     --run) RUN=$2 ;;
@@ -1446,39 +1466,77 @@ screen_tail() {  # the screen's last 40 rows down to its last row with text: wha
 report_sig() {  # the report file's identity now: inode, size, modification time (or "absent")
   local f
   f=$(wf report)
-  if [ -e "$f" ]; then stat -c '%i:%s:%.9Y' "$f"; else printf absent; fi
+  # A report is a regular file, also through a symlink: the signature is the file's own, not the link's.
+  if [ -f "$f" ]; then stat -L -c '%i:%s:%.9Y' "$f" 2> /dev/null || printf absent; else printf absent; fi
 }
-report_fresh() {  # the report is non-empty and was written during the current turn
+report_fresh() {  # the report is a non-empty regular file written during the current turn
   local f
   f=$(wf report)
-  [ "$(wf turn)" -gt 0 ] && [ -s "$f" ] && [ "$(report_sig)" != "$(wf report_snapshot)" ]
+  [ "$(wf turn)" -gt 0 ] && [ -f "$f" ] && [ -s "$f" ] && [ "$(report_sig)" != "$(wf report_snapshot)" ]
 }
 
-emit_b() {  # emit_b EXIT [SCREEN] [false]: a mode B worker's state as the call's result; false: this prompt was not delivered
-  emit "$1" "$(jq -c --arg st "${AGENT_STATUS:-unknown}" --arg sc "${2:-}" --arg d "${3:-}" \
-    '{id, agent_name, agent_status: $st, state, turn, delivered: (if $d == "false" then false else .delivered end),
-      report_turn, report,
-      report_ready: (.turn > 0 and .report_turn == .turn and .delivered != false), session_id}
-     + (if .session_ambiguous then {session_ambiguous: true} else {} end)
-     + (if $sc == "" then {} else {screen: $sc} end)' <<< "$W")"
+# --env values never leave in a result: every screen and status text has each one replaced with
+# <redacted>. They are read back from the launcher's export lines, which this script wrote with %q,
+# one word each, between its two marker lines. Values under 6 characters stay (a "1" would blank the
+# option numbers of every dialog).
+ENV_VALS=""
+env_vals() {  # ENV_VALS: the worker's --env values as a JSON array, longest first
+  local f line
+  [ -z "$ENV_VALS" ] || return 0
+  ENV_VALS='[]'
+  f=$(wf launcher)
+  [ -n "$f" ] && [ -r "$f" ] || return 0
+  ENV_VALS=$(
+    trap - ERR
+    set +e
+    sed -n '/^# --env begin$/,/^# --env end$/p' "$f" | while IFS= read -r line; do
+      case $line in
+        'export '[A-Za-z_]*=*)
+          line=${line#export }
+          (eval "v=${line#*=}" 2> /dev/null && printf '%s' "$v" | base64 -w0; echo) ;;
+      esac
+    done | jq -Rnc '[inputs | select(length > 0) | @base64d | select(length >= 6)] | unique | sort_by(-length)' 2> /dev/null
+  ) || ENV_VALS='[]'
+  [ -n "$ENV_VALS" ] || ENV_VALS='[]'
 }
-gone_b() { transition gone '{}'; AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
+RED_JQ='def red($vals): reduce $vals[] as $v (.; split($v) | join("<redacted>"));'
+
+b_json() {  # b_json [SCREEN] [false]: a mode B worker's state as a result; false: this prompt never reached the send
+  env_vals
+  jq -c --arg st "${AGENT_STATUS:-unknown}" --arg sc "${1:-}" --arg d "${2:-}" --argjson vals "$ENV_VALS" \
+    "$RED_JQ"'
+    {id, agent_name, agent_status: $st, state, turn, delivered: (if $d == "false" then false else .delivered end),
+      report_turn, report,
+      report_ready: ($d != "false" and .turn > 0 and .report_turn == .turn and .delivered != false), session_id}
+     + (if .session_ambiguous then {session_ambiguous: true} else {} end)
+     + (if $sc == "" then {} else {screen: ($sc | red($vals))} end)' <<< "$W"
+}
+emit_b() { emit "$1" "$(b_json "${2:-}" "${3:-}")"; }   # emit_b EXIT [SCREEN] [false]
+gone_b() { transition gone '{}'; AGENT_STATUS=gone; emit_b 4 "$(screen_tail)" "${1:-}"; }   # gone_b [false]
 blocked_b() {  # blocked_b [SCREEN]: at a dialog; the result's screen is SCREEN or a fresh read
   transition blocked '{}'; AGENT_STATUS=blocked; emit_b 5 "${1:-$(screen_tail)}"
 }
 
 # Codex's "Trust this folder?" reports no status at all, and its hooks review may not either, so for
-# Codex the bottom of the screen is read too: a dialog there is an option list with one option
-# selected ("› 1. ...") above a key line naming enter or esc. Words in the transcript never decide.
+# Codex the bottom of the screen is read too. A dialog there is a selected option ("› 1. ...") in
+# the last twelve rows with, below it, a key hint row naming enter ("enter continue · esc back")
+# and no composer row (a "›" row that is not an option). A finished turn whose transcript holds a
+# numbered line and the word Enter has its composer below them, so it is not a dialog.
 codex_dialog() {  # codex_dialog TEXT: Codex's screen ends in a dialog
   local -a rows
-  local n last3 last12 keys opts
+  local n i sel=-1 hint=0
   mapfile -t rows < <(sed -e 's/[[:space:]]*$//' -e '/^$/d' <<< "$1")
   n=${#rows[@]}
   [ "$n" -gt 0 ] || return 1
-  last3=$((n > 3 ? n - 3 : 0)) last12=$((n > 12 ? n - 12 : 0))
-  keys=$(printf '%s\n' "${rows[@]:last3}") opts=$(printf '%s\n' "${rows[@]:last12}")
-  grep -q -E -i '(^|[^a-z])(enter|esc)([^a-z]|$)' <<< "$keys" && grep -q -E '^ *› *[0-9]+\. ' <<< "$opts"
+  for ((i = n - 1; i >= 0 && i >= n - 12; i--)); do
+    if [[ ${rows[i]} =~ ^\ *›\ *[0-9]+\.\  ]]; then sel=$i; break; fi
+  done
+  [ "$sel" -ge 0 ] || return 1
+  for ((i = sel + 1; i < n; i++)); do
+    if [[ ${rows[i]} =~ ^\ *› ]]; then return 1; fi
+    if [[ ${rows[i],,} =~ (^|[^a-z])enter([^a-z]|$) ]]; then hint=1; fi
+  done
+  [ "$hint" = 1 ]
 }
 
 # A background task the agent still runs shows in the bottom rows of its screen: Antigravity's footer
@@ -1533,7 +1591,7 @@ codex_rollout_session() {  # the checkout's Codex rollout ids written since the 
     while IFS= read -r f; do
       head -n 1 "$f" 2> /dev/null | jq -r --arg c "$(wf checkout)" \
         'select(.type == "session_meta" and .payload.cwd == $c and .payload.originator == "codex-tui"
-                and .payload.parent_thread_id == null) | .payload.id' 2> /dev/null || true
+                and .payload.parent_thread_id == null and (.payload.source | type) == "string") | .payload.id' 2> /dev/null || true
     done | sed '/^$/d' | sort -u)
   case $ids in
     '') ;;
@@ -1670,8 +1728,10 @@ settle_b() {  # settle_b DEADLINE_MS: after a delivered prompt, until the turn e
     fi
     [ "$B_STATUS_MS" -le "$anchor" ] || anchor=$B_STATUS_MS
     text=$(screen_tail)
-    if bg_task_shown "$text"; then anchor=$(now_ms); fi
-    if [ "$(($(now_ms) - anchor))" -ge "$PAUSE_MS" ]; then
+    # A background task on screen holds the turn open whatever the grace, --grace 0 included.
+    if bg_task_shown "$text"; then
+      anchor=$(now_ms)
+    elif [ "$(($(now_ms) - anchor))" -ge "$PAUSE_MS" ]; then
       in_time "$1" || emit_b 3
       session_fill rollout
       transition settled '{}'
@@ -1699,9 +1759,13 @@ write_launcher() {  # out/<id>.launch.sh: the agent's environment and argv, so n
     {
       printf '#!/usr/bin/env bash\n'
       printf '# Launcher of mode B worker %s, written by hc-worker.sh start. It can hold secrets (--env).\n' "$ID"
+      # The guard: a bare hc run by the worker reaches a throwaway core, never the conductor's.
+      printf 'export HC_SESSION=orch-worker-guard\n'
+      printf '# --env begin\n'
       for e in "${ENVS[@]}"; do printf 'export %s=%q\n' "${e%%=*}" "${e#*=}"; done
+      printf '# --env end\n'
       # The agent must not act as its own terminal towards hc; HC_SCOPE stays, close finds leftovers by it.
-      printf 'unset HC_TERMINAL_ID\n'
+      printf 'unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SOCKET\n'
       # The program is found on the PATH set above. Codex runs its commands outside hc without --no-daemon.
       printf 'exec %q' "$prog"
       [ "$KIND" != codex ] || printf ' --no-daemon'
@@ -1725,8 +1789,13 @@ cmd_start() {
   local e n=0
   for e in "${ENVS[@]}"; do
     n=$((n + 1))
-    # The item is not echoed: its value can be a secret.
-    [[ $e =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || fail 64 usage "--env takes KEY=VALUE (--env item $n does not)"
+    # Only the key is ever echoed: the value can be a secret, and so can an item with no "=".
+    [[ $e == *=* ]] || fail 64 usage "--env takes KEY=VALUE (--env item $n has no =)"
+    [[ $e =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || fail 64 usage "--env takes KEY=VALUE (--env item $n: bad key ${e%%=*})"
+    case ${e%%=*} in
+      # hc's own: the scope is how close finds what the agent detached, and the rest say which core and terminal.
+      HC_SCOPE|HC_TERMINAL_ID|HC_TERMINAL_SOCKET|HC_SOCKET) fail 64 env_reserved "--env may not set ${e%%=*}: hc sets it" ;;
+    esac
   done
   CWD=$(cd "$CWD" && pwd -P)
   REPORT=$(abs "$REPORT")
@@ -1758,7 +1827,7 @@ cmd_start() {
 mode_b_worker() {  # the current worker is an open mode B worker
   [ "$(wf mode)" = B ] || fail 64 usage "$SUB is for mode B workers; $ID is mode A"
   [ "$(wf state)" != closed ] || fail 64 closed "worker $ID is closed"
-  case $(wf state) in gone|closing) AGENT_STATUS=gone; emit_b 4 ;; esac
+  case $(wf state) in gone|closing) AGENT_STATUS=gone; emit_b 4 "" "$([ "$SUB" != prompt ] || echo false)" ;; esac
 }
 delivered() { jq -r .delivered <<< "$W"; }   # true, false (the last prompt was refused) or null (none yet)
 
@@ -1805,30 +1874,33 @@ cmd_prompt() {
   setup_run
   parse_timeout 7000000
   parse_grace
-  local deadline=$(($(now_ms) + T)) open=false text="" cond=() ht
+  local deadline=$(($(now_ms) + T)) text="" cond=() ht
   load_worker
   mode_b_worker
   [ -f "$TEXT_FILE" ] || fail 64 usage "--text-file not found: $TEXT_FILE"
   [ -s "$TEXT_FILE" ] || fail 64 usage "--text-file is empty: $TEXT_FILE"
   [ "$(stat -c %s "$TEXT_FILE")" -le 100000 ] ||
     fail 64 usage "--text-file is over 100000 bytes: put the text in a file and name it in the prompt"
-  term_b || gone_b
-  # A prompt that is refused opens no turn: the record goes back to before it. With no turn open
-  # that is delivered false, so no wait can take an earlier turn's report for this prompt's. A turn
-  # this script opened and has not seen end stays as it is, so a wait still finds it; the result
-  # says delivered false either way.
-  if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked)$ ]]; then open=true; fi
+  term_b || gone_b false
+  # One open turn at a time. A delivered turn stays open until wait resolves it (its report, 6, or
+  # gone), also after a prompt or wait that timed out or stopped at a dialog. A second prompt then
+  # would take over its report snapshot, so it is refused and sends nothing; the turn, its hc
+  # counter and its snapshot stay as they are.
+  if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked)$ ]]; then
+    emit 64 "$(b_json "" false | jq -c --arg m "turn $(wf turn) is still open: wait for it (at a dialog: answer it, then wait)" \
+      '{error: {code: "turn_open", message: $m}} + .')"
+  fi
+  # A prompt that is refused opens no turn: the record goes back to before it, with delivered
+  # false, so no wait can take an earlier turn's report for this prompt's.
   BEFORE_STATE=$(wf state)
-  BEFORE=$(jq -c --argjson o "$open" '{turn, hc_turn, report_snapshot, prompted_at, prompted_ms, delivered: $o}' <<< "$W")
+  BEFORE=$(jq -c '{turn, hc_turn, report_snapshot, prompted_at, prompted_ms, delivered: false}' <<< "$W")
   if [ "$(wf harness)" = codex ] && [[ $AGENT_STATUS =~ ^(unknown|idle|done)$ ]]; then
     # A Codex dialog can report no status, or idle: the screen says so. Nothing is sent.
     text=$(screen_tail)
     if codex_dialog "$text"; then AGENT_STATUS=blocked; refuse_b 5 blocked "$text"; fi
   fi
   case $AGENT_STATUS in
-    blocked)
-      [ "$open" = false ] || fail 64 turn_open "turn $(wf turn) is still open, at a dialog: answer it, then wait"
-      refuse_b 5 blocked "$(screen_tail)" ;;
+    blocked) refuse_b 5 blocked "$(screen_tail)" ;;
     idle) cond=(--if idle) ;;   # checked and sent in one hc call
     done) ;;                    # hc send --if takes no "done": this look, then a plain send
     *) refuse_b 3 "" "$(screen_tail)" ;;   # working, error, or no report yet
@@ -1896,8 +1968,12 @@ live_json() {  # LIVE: what hc and the process table say now about the current w
   fi
   if [ "$(wf mode)" = B ]; then
     report_fresh && fresh=true
-    LIVE=$(jq -cn --argjson p "$present" --argjson t "$term" --argjson f "$fresh" \
-      '{pane_present: $p} + ($t // {}) + {report_written_this_turn: $f}')
+    env_vals
+    LIVE=$(jq -cn --argjson p "$present" --argjson t "$term" --argjson f "$fresh" --argjson vals "$ENV_VALS" \
+      "$RED_JQ"'
+      {pane_present: $p}
+      + (($t // {}) | if .status == null then . else .status |= with_entries(if (.value | type) == "string" then .value |= red($vals) else . end) end)
+      + {report_written_this_turn: $f}')
     return 0
   fi
   read_started || true
