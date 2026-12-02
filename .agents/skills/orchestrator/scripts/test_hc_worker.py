@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""CLI tests for hc-worker.sh (common parts and mode A) against an isolated hc session.
+"""CLI tests for hc-worker.sh (common parts, mode A and mode B) against an isolated hc session.
+
+Mode B tests never start a real agent: every start goes through start_agent, which puts a folder
+of fake claude, codex, pi and agy programs first on the agent's PATH.
 
 Run: python3 .agents/skills/orchestrator/scripts/test_hc_worker.py
 """
@@ -19,6 +22,51 @@ import unittest
 sys.dont_write_bytecode = True
 
 SCRIPT = Path(__file__).with_name('hc-worker.sh')
+
+# A fake interactive agent: it reports OSC 7501 states and reacts to the lines typed into it.
+FAKE_AGENT = r'''#!/usr/bin/env bash
+st() { local seq="state=$1"; [ -z "${2:-}" ] || seq+=":kind=$2"; printf '\033]7501;%s:app=fake\033\\' "$seq"; }
+dir=${FAKE_DIR:?}
+printf '%s\n' "$0" "$@" > "$dir/argv"
+printf 'var=%s\nhc_terminal_id=%s\nhc_scope=%s\n' "${FAKE_VAR:-unset}" "${HC_TERMINAL_ID:-unset}" "${HC_SCOPE:-unset}" > "$dir/env"
+echo "fake agent up"
+midturn=0
+case ${FAKE_SESSION:-} in
+  claude)   # what Claude Code keeps open: <tmp>/claude-<uid>/<cwd-slug>/<session-id>/tasks
+    mkdir -p "$dir/claude-$(id -u)/slug/$FAKE_SID/tasks"
+    exec 8< "$dir/claude-$(id -u)/slug/$FAKE_SID/tasks" ;;
+  codex)    # what Codex keeps open: its own rollout and a sub-agent's
+    mkdir -p "$dir/sessions/2026/12/02"
+    main="$dir/sessions/2026/12/02/rollout-2026-12-02T10-00-00-$FAKE_SID.jsonl"
+    sub="$dir/sessions/2026/12/02/rollout-2026-12-02T10-00-01-11111111-2222-3333-4444-555555555555.jsonl"
+    printf '{"type":"session_meta","payload":{"id":"%s","source":"cli"}}\n' "$FAKE_SID" > "$main"
+    printf '{"type":"session_meta","payload":{"id":"11111111-2222-3333-4444-555555555555","source":{"subagent":{"other":"guardian"}},"parent_thread_id":"%s"}}\n' "$FAKE_SID" > "$sub"
+    exec 7< "$main" 8< "$sub" ;;
+esac
+case ${FAKE_START:-idle} in
+  idle) st idle ;;
+  blocked) echo "Do you trust this folder? y/n"; st blocked permission ;;
+  silent) ;;
+  codex_dialog) printf '  Trust this folder?\n\n› 1. Trust and continue\n  2. Open restricted\n\n  Press enter to continue\n' ;;
+esac
+while IFS= read -r line; do
+  case $line in
+    y)
+      if [ "$midturn" = 1 ]; then
+        midturn=0; st working; sleep 0.3; echo "report after dialog" > "$FAKE_REPORT"; st done
+      else
+        st idle
+      fi ;;
+    work) st working; sleep 0.5; echo "report" > "$FAKE_REPORT"; st done ;;
+    noreport) st working; sleep 0.5; st done ;;
+    pause) st working; sleep 0.5; st done; sleep 2; st working; sleep 0.5; echo "report" > "$FAKE_REPORT"; st done ;;
+    bgtask) st working; sleep 0.3; st done; echo "1 task(s) · /tasks"; sleep 3; st working; sleep 0.3; echo "report" > "$FAKE_REPORT"; st done ;;
+    hold) st working ;;
+    block) st working; sleep 0.3; echo "Run this command? y/n"; midturn=1; st blocked permission ;;
+    spawn) setsid sleep 300 < /dev/null > /dev/null 2>&1 & echo $! > "$dir/child" ;;
+  esac
+done
+'''
 
 
 def proc_alive(pid: int) -> bool:
@@ -156,17 +204,50 @@ class HcWorkerTest(unittest.TestCase):
         wrapper.chmod(0o755)
         return {'PATH': f'{bin_dir}:{self.base_env["PATH"]}'}
 
-    def test_01_no_terminal_and_mode_b_not_built(self):
+    def start_agent(self, run_dir, cond, wid, kind='claude', fake_start='idle', extra=(), args_lines=('--model', 'fake')):
+        """start a mode B worker whose program is the fake agent; returns (rc, data, fake_dir, report)."""
+        fakebin = run_dir / 'fakebin'
+        if not fakebin.exists():
+            fakebin.mkdir()
+            for name in ('claude', 'codex', 'pi', 'agy'):
+                p = fakebin / name
+                p.write_text(FAKE_AGENT)
+                p.chmod(0o755)
+        fake_dir = run_dir / f'fake-{wid}'
+        fake_dir.mkdir()
+        report = run_dir / 'out' / wid / 'report.md'
+        args_file = run_dir / f'{wid}.args'
+        args_file.write_text(''.join(f'{a}\n' for a in args_lines))
+        rc, data = self.run_script(
+            'start', '--run', str(run_dir), '--id', wid, '--label', f'{wid} {kind}', '--cwd', str(run_dir),
+            '--kind', kind, '--args-file', str(args_file), '--report', str(report),
+            # The fake programs come first on the agent's PATH, so no real agent can start.
+            '--env', f'PATH={fakebin}:{self.base_env["PATH"]}',
+            '--env', f'FAKE_DIR={fake_dir}', '--env', f'FAKE_REPORT={report}', '--env', f'FAKE_START={fake_start}',
+            *extra, conductor=cond, timeout=60,
+        )
+        self.addCleanup(self.run_script, 'close', '--run', str(run_dir), '--all', conductor=cond)
+        return rc, data, fake_dir, report
+
+    def prompt(self, run_dir, cond, wid, text, *extra, timeout=60):
+        f = run_dir / f'{wid}.prompt'
+        f.write_text(text + '\n')
+        return self.run_script('prompt', '--run', str(run_dir), '--id', wid, '--text-file', str(f), *extra,
+                               conductor=cond, timeout=timeout)
+
+    def worker(self, run_dir, wid):
+        reg = json.loads((run_dir / 'workers.json').read_text())
+        return next(w for w in reg['workers'] if w['id'] == wid)
+
+    def test_01_no_terminal_and_mcp_not_built(self):
         rc, data = self.run_script('status', '--run', str(self.tmp), conductor=None)
         self.assertEqual(rc, 2)
         self.assertEqual(data['error']['code'], 'not_in_hc')
         self.assertIn('dispatch with background Bash instead', data['error']['message'])
 
-        for sub in ('start', 'ready', 'keys', 'prompt', 'mcp'):
-            with self.subTest(sub=sub):
-                rc, data = self.run_script(sub, '--run', str(self.tmp), conductor='t1')
-                self.assertEqual(rc, 64)
-                self.assertEqual(data['error']['code'], 'not_built')
+        rc, data = self.run_script('mcp', '--run', str(self.tmp), conductor='t1')
+        self.assertEqual(rc, 64)
+        self.assertEqual(data['error']['code'], 'not_built')
 
     def test_02_first_launch_conductor_in_space(self):
         cond = self.start_fake_terminal('cond-sp', {'herdr.space': 'sp-alpha'})
@@ -950,6 +1031,264 @@ class HcWorkerTest(unittest.TestCase):
         reg2 = json.loads((run_dir / 'workers.json').read_text())
         self.assertIs(reg2['pinned'], True)
         self.assertEqual(self.hc_json('get', '--json', cond)['labels'].get('herdr.pinned'), '1')
+
+    def test_17_start_ready_env_argv_and_status(self):
+        cond = self.start_fake_terminal('cond-b17', {'herdr.space': 'sp-b17'})
+        run_dir = self.make_run('bstart')
+        run_tag = hashlib.sha1(str(run_dir.resolve()).encode()).hexdigest()[:4]
+        secret = 'hello world $HOME "q"'
+        rc, data, fake_dir, report = self.start_agent(
+            run_dir, cond, 'B1-1', extra=('--env', f'FAKE_VAR={secret}'),
+            args_lines=('--model', 'a b', '', '$HOME', "it's"))
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data['state'], 'ready')
+        self.assertEqual(data['agent_status'], 'idle')
+        self.assertEqual(data['turn'], 0)
+        self.assertIsNone(data['delivered'])
+        self.assertIs(data['report_ready'], False)
+        self.assertEqual(data['report'], str(report.resolve()))
+        self.assertTrue(report.parent.is_dir())
+
+        w = self.worker(run_dir, 'B1-1')
+        self.assertEqual(w['mode'], 'B')
+        self.assertEqual(w['space'], 'sp-b17')
+        term = self.hc_json('get', '--json', w['pane_id'])
+        self.assertEqual(term['state'], 'live')
+        self.assertEqual(term['pid'], w['terminal_pid'])
+        self.assertEqual(term['labels'].get('orch.run'), run_tag)
+        self.assertEqual(term['labels'].get('orch.id'), 'B1-1')
+        self.assertEqual(term['labels'].get('herdr.space'), 'sp-b17')
+        self.assertEqual(term['labels'].get('herdr.tab'), f'orch-{run_tag}-B1-1')
+        self.assertIsNone(term['parent'])
+        self.assertEqual(term['status']['state'], 'idle')
+        # --env values travel in the launcher file only: not on hc's command line.
+        launcher = run_dir / 'out' / 'B1-1.launch.sh'
+        self.assertEqual(term['argv'], ['bash', str(launcher.resolve())])
+        self.assertEqual(launcher.stat().st_mode & 0o077, 0)
+
+        # The agent got the variable as given, lost HC_TERMINAL_ID, kept HC_SCOPE, and got the args
+        # file's lines as argv: one line one argument, empty lines skipped, nothing expanded.
+        env = dict(ln.split('=', 1) for ln in (fake_dir / 'env').read_text().splitlines())
+        self.assertEqual(env['var'], secret)
+        self.assertEqual(env['hc_terminal_id'], 'unset')
+        self.assertNotEqual(env['hc_scope'], 'unset')
+        argv = (fake_dir / 'argv').read_text().splitlines()
+        self.assertEqual(Path(argv[0]).name, 'claude')
+        self.assertEqual(argv[1:], ['--model', 'a b', '$HOME', "it's"])
+
+        rc, st = self.run_script('status', '--run', str(run_dir), '--id', 'B1-1', conductor=cond)
+        self.assertEqual(rc, 0)
+        live = st['workers'][0]['live']
+        self.assertIs(live['pane_present'], True)
+        self.assertEqual(live['status']['state'], 'idle')
+        self.assertIs(live['report_written_this_turn'], False)
+        self.assertNotIn('hc_scope', st['workers'][0])
+
+        # A bad --env item is refused without echoing it.
+        rc, bad = self.run_script(
+            'start', '--run', str(run_dir), '--id', 'B1-2', '--label', 'x', '--cwd', str(run_dir), '--kind', 'claude',
+            '--args-file', str(run_dir / 'B1-1.args'), '--report', str(report), '--env', 'topsecretvalue', conductor=cond)
+        self.assertEqual(rc, 64)
+        self.assertNotIn('topsecretvalue', json.dumps(bad))
+
+        # Codex gets --no-daemon ahead of its own arguments.
+        rc, cx, cx_dir, _ = self.start_agent(run_dir, cond, 'B1-3', kind='codex', args_lines=('-m', 'fake'))
+        self.assertEqual(rc, 0, cx)
+        cx_argv = (cx_dir / 'argv').read_text().splitlines()
+        self.assertEqual(Path(cx_argv[0]).name, 'codex')
+        self.assertEqual(cx_argv[1:], ['--no-daemon', '-m', 'fake'])
+
+    def test_18_start_at_dialog_keys_then_ready(self):
+        cond = self.start_fake_terminal('cond-b18')
+        run_dir = self.make_run('bdialog')
+        rc, data, _, _ = self.start_agent(run_dir, cond, 'B2-1', fake_start='blocked')
+        self.assertEqual(rc, 5, data)
+        self.assertEqual(data['state'], 'blocked')
+        self.assertEqual(data['agent_status'], 'blocked')
+        self.assertIn('Do you trust this folder?', data['screen'])
+
+        rc, bad = self.run_script('keys', '--run', str(run_dir), '--id', 'B2-1', '--keys', 'bogus', conductor=cond)
+        self.assertEqual(rc, 64)
+        rc, keys = self.run_script('keys', '--run', str(run_dir), '--id', 'B2-1', '--keys', 'y enter', conductor=cond)
+        self.assertEqual(rc, 0, keys)
+        self.assertEqual(keys['keys'], 'y enter')
+
+        rc, ready = self.run_script('ready', '--run', str(run_dir), '--id', 'B2-1', conductor=cond)
+        self.assertEqual(rc, 0, ready)
+        self.assertEqual(ready['state'], 'ready')
+        self.assertEqual(ready['agent_status'], 'idle')
+
+    def test_19_start_never_reports_and_codex_dialog_on_screen(self):
+        cond = self.start_fake_terminal('cond-b19')
+        run_dir = self.make_run('bsilent')
+        rc, data, _, _ = self.start_agent(run_dir, cond, 'B3-1', fake_start='silent', extra=('--timeout', '2500'))
+        self.assertEqual(rc, 3, data)
+        self.assertEqual(data['state'], 'starting')
+        self.assertEqual(data['agent_status'], 'unknown')
+        self.assertIn('fake agent up', data['screen'])
+        # It stays: a later ready looks again.
+        self.assertEqual(self.hc_json('get', '--json', self.worker(run_dir, 'B3-1')['pane_id'])['state'], 'live')
+
+        # Codex's trust dialog reports no status: the screen decides.
+        rc, cx, _, _ = self.start_agent(run_dir, cond, 'B3-2', kind='codex', fake_start='codex_dialog')
+        self.assertEqual(rc, 5, cx)
+        self.assertEqual(cx['state'], 'blocked')
+        self.assertIn('Trust this folder?', cx['screen'])
+        rc, pr = self.prompt(run_dir, cond, 'B3-2', 'work')
+        self.assertEqual(rc, 5, pr)
+        self.assertIs(pr['delivered'], False)
+        self.assertEqual(pr['turn'], 0)
+
+        # A program that is not on the agent's PATH: the terminal ends at once, and start says gone.
+        rc, nf, _, _ = self.start_agent(run_dir, cond, 'B3-3', kind='pi', extra=('--env', 'PATH=/nonexistent'))
+        self.assertEqual(rc, 4, nf)
+        self.assertEqual(nf['state'], 'gone')
+        self.assertIn('not found', nf['screen'])
+
+    def test_20_prompt_turns_report_and_dialog_mid_turn(self):
+        cond = self.start_fake_terminal('cond-b20')
+        run_dir = self.make_run('bturns')
+        sid = '0a1b2c3d-1111-2222-3333-444455556666'
+        rc, data, _, report = self.start_agent(
+            run_dir, cond, 'B4-1', extra=('--env', 'FAKE_SESSION=claude', '--env', f'FAKE_SID={sid}'))
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data['session_id'], sid)   # from the agent's open tasks folder
+
+        # First prompt: working, then done with the report written in the turn.
+        rc, p1 = self.prompt(run_dir, cond, 'B4-1', 'work')
+        self.assertEqual(rc, 0, p1)
+        self.assertEqual(p1['state'], 'reported')
+        self.assertEqual((p1['turn'], p1['report_turn']), (1, 1))
+        self.assertIs(p1['delivered'], True)
+        self.assertIs(p1['report_ready'], True)
+        self.assertEqual(p1['agent_status'], 'done')
+        self.assertTrue(report.read_text().startswith('report'))
+
+        # A second prompt reaches an agent that reports done.
+        rc, p2 = self.prompt(run_dir, cond, 'B4-1', 'work')
+        self.assertEqual(rc, 0, p2)
+        self.assertEqual((p2['turn'], p2['report_turn']), (2, 2))
+
+        # Blocked mid-turn: 5 with delivered true; keys answer it and wait gets the turn's report.
+        rc, p3 = self.prompt(run_dir, cond, 'B4-1', 'block')
+        self.assertEqual(rc, 5, p3)
+        self.assertIs(p3['delivered'], True)
+        self.assertEqual(p3['turn'], 3)
+        self.assertIn('Run this command?', p3['screen'])
+        rc, _ = self.run_script('keys', '--run', str(run_dir), '--id', 'B4-1', '--keys', 'y enter', conductor=cond)
+        self.assertEqual(rc, 0)
+        rc, w3 = self.run_script('wait', '--run', str(run_dir), '--id', 'B4-1', conductor=cond, timeout=60)
+        self.assertEqual(rc, 0, w3)
+        self.assertEqual((w3['turn'], w3['report_turn']), (3, 3))
+        self.assertEqual(report.read_text().strip(), 'report after dialog')
+
+    def test_21_turn_ends_without_report(self):
+        cond = self.start_fake_terminal('cond-b21')
+        run_dir = self.make_run('bnorep')
+        rc, data, _, report = self.start_agent(run_dir, cond, 'B5-1')
+        self.assertEqual(rc, 0, data)
+        t0 = time.time()
+        rc, p = self.prompt(run_dir, cond, 'B5-1', 'noreport', '--grace', '1500')
+        self.assertEqual(rc, 6, p)
+        self.assertGreaterEqual(time.time() - t0, 1.5)
+        self.assertEqual(p['state'], 'settled')
+        self.assertIs(p['delivered'], True)
+        self.assertIs(p['report_ready'], False)
+        self.assertIsNone(p['report_turn'])
+        self.assertIn('noreport', p['screen'])
+        self.assertFalse(report.exists())
+
+    def test_22_turn_pauses_then_works_again_and_reports(self):
+        cond = self.start_fake_terminal('cond-b22')
+        run_dir = self.make_run('bpause')
+        rc, data, _, report = self.start_agent(run_dir, cond, 'B6-1')
+        self.assertEqual(rc, 0, data)
+        # The agent ends its turn without the report, works again 2 s later and writes it.
+        rc, p = self.prompt(run_dir, cond, 'B6-1', 'pause', '--grace', '8000')
+        self.assertEqual(rc, 0, p)
+        self.assertEqual(p['state'], 'reported')
+        self.assertEqual((p['turn'], p['report_turn']), (1, 1))
+        self.assertTrue(report.exists())
+        # hc counted two turns for the one prompt.
+        self.assertEqual(self.hc_json('get', '--json', self.worker(run_dir, 'B6-1')['pane_id'])['turn'], 2)
+
+        # A background task in the footer holds the turn open past the grace (1 s here, 3 s pause).
+        rc, p = self.prompt(run_dir, cond, 'B6-1', 'bgtask', '--grace', '1000')
+        self.assertEqual(rc, 0, p)
+        self.assertEqual((p['turn'], p['report_turn']), (2, 2))
+
+    def test_23_prompt_refused_at_dialog_and_while_working(self):
+        cond = self.start_fake_terminal('cond-b23')
+        run_dir = self.make_run('brefuse')
+        rc, data, _, _ = self.start_agent(run_dir, cond, 'B7-1', fake_start='blocked')
+        self.assertEqual(rc, 5, data)
+        rc, p = self.prompt(run_dir, cond, 'B7-1', 'work')
+        self.assertEqual(rc, 5, p)
+        self.assertIs(p['delivered'], False)
+        self.assertEqual(p['turn'], 0)
+        self.assertIn('Do you trust this folder?', p['screen'])
+        self.assertNotIn('work', p['screen'])
+
+        rc, data, _, report = self.start_agent(run_dir, cond, 'B7-2')
+        self.assertEqual(rc, 0, data)
+        rc, held = self.prompt(run_dir, cond, 'B7-2', 'hold', '--timeout', '2500')
+        self.assertEqual(rc, 3, held)
+        self.assertIs(held['delivered'], True)
+        self.assertEqual(held['agent_status'], 'working')
+        pane = self.worker(run_dir, 'B7-2')['pane_id']
+        before = self.hc('read', pane).stdout
+        rc, p = self.prompt(run_dir, cond, 'B7-2', 'work')
+        self.assertEqual(rc, 3, p)
+        self.assertIs(p['delivered'], False)
+        self.assertEqual(p['agent_status'], 'working')
+        self.assertEqual(self.hc('read', pane).stdout, before)   # nothing was typed
+        self.assertFalse(report.exists())
+        # The open turn is kept: wait still follows it.
+        w = self.worker(run_dir, 'B7-2')
+        self.assertEqual((w['turn'], w['delivered'], w['state']), (1, True, 'working'))
+        rc, wt = self.run_script('wait', '--run', str(run_dir), '--id', 'B7-2', '--timeout', '1500', conductor=cond)
+        self.assertEqual(rc, 3, wt)
+        self.assertIs(wt['delivered'], True)
+
+    def test_24_close_mode_b_stops_agent_detached_child_and_removes_terminal(self):
+        cond = self.start_fake_terminal('cond-b24')
+        run_dir = self.make_run('bclose')
+        sid = '0a1b2c3d-aaaa-bbbb-cccc-444455556666'
+        rc, data, fake_dir, _ = self.start_agent(
+            run_dir, cond, 'B8-1', kind='codex', extra=('--env', 'FAKE_SESSION=codex', '--env', f'FAKE_SID={sid}'))
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data['session_id'], sid)   # its own open rollout, not the sub-agent's
+        w = self.worker(run_dir, 'B8-1')
+        pane, tpid = w['pane_id'], w['terminal_pid']
+        self.hc('send', '--', pane, 'spawn')
+        child_file = fake_dir / 'child'
+        for _ in range(50):
+            if child_file.exists() and child_file.read_text().strip():
+                break
+            time.sleep(0.1)
+        child = int(child_file.read_text().strip())
+        child_start = proc_start(child)
+        self.addCleanup(lambda: proc_start(child) == child_start and os.kill(child, signal.SIGKILL))
+        self.assertTrue(proc_alive(child))
+        self.assertTrue(proc_alive(tpid))
+
+        rc, closed = self.run_script('close', '--run', str(run_dir), '--id', 'B8-1', conductor=cond, timeout=60)
+        self.assertEqual(rc, 0, closed)
+        self.assertEqual(closed['state'], 'closed')
+        self.assertIs(closed['pane_closed'], True)
+        self.assertIn(closed['worker'], ('stopped', 'killed'))
+        self.assertNotIn('codex_cleanup', closed)   # a mode B Codex runs no companion
+        self.assertFalse(proc_alive(tpid))
+        self.assertFalse(proc_alive(child))
+        self.assertEqual(self.hc('get', '--json', pane, check=False).returncode, 3)
+        self.assertEqual(self.worker(run_dir, 'B8-1')['state'], 'closed')
+
+        rc, again = self.run_script('close', '--run', str(run_dir), '--id', 'B8-1', conductor=cond)
+        self.assertEqual(rc, 0)
+        self.assertIs(again['already_closed'], True)
+        rc, p = self.prompt(run_dir, cond, 'B8-1', 'work')
+        self.assertEqual(rc, 64)
+        self.assertEqual(p['error']['code'], 'closed')
 
 
 if __name__ == '__main__':

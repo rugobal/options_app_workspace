@@ -4,12 +4,12 @@
 #   hc-worker.sh launch --run DIR --id ID --label TEXT --cwd DIR --harness claude|codex|deepseek|agy|plain
 #                       --cmd-file FILE [--workspace-label TEXT]
 #   hc-worker.sh start  --run DIR --id ID --label TEXT --cwd DIR --kind claude|codex|pi|agy --args-file FILE
-#                       --report FILE [--env KEY=VALUE]... [--timeout MS] [--workspace-label TEXT]   (not built yet)
-#   hc-worker.sh ready  --run DIR --id ID [--timeout MS]                                              (not built yet)
-#   hc-worker.sh keys   --run DIR --id ID --keys "KEY [KEY]..."                                       (not built yet)
-#   hc-worker.sh prompt --run DIR --id ID --text-file FILE [--timeout MS]                             (not built yet)
-#   hc-worker.sh mcp    --run DIR --id ID [--timeout MS]                                              (not built yet)
-#   hc-worker.sh wait   --run DIR --id ID [--timeout MS]
+#                       --report FILE [--env KEY=VALUE]... [--timeout MS] [--workspace-label TEXT]
+#   hc-worker.sh ready  --run DIR --id ID [--timeout MS]
+#   hc-worker.sh keys   --run DIR --id ID --keys "KEY [KEY]..."
+#   hc-worker.sh prompt --run DIR --id ID --text-file FILE [--timeout MS] [--grace MS]
+#   hc-worker.sh mcp    --run DIR --id ID [--timeout MS]                                (not built yet)
+#   hc-worker.sh wait   --run DIR --id ID [--timeout MS] [--grace MS]
 #   hc-worker.sh status --run DIR [--id ID]
 #   hc-worker.sh state  --run DIR --id ID --state working|blocked|idle [--message TEXT]
 #   hc-worker.sh close  --run DIR (--id ID | --all)
@@ -17,8 +17,8 @@
 # Every hc call runs with HC_TERMINAL_ID unset, and every worker starts with --no-parent --no-notify,
 # so hc never injects parent notes into the conductor and workers outlive the conductor terminal.
 #
-# Space and tabs. At the run's first launch, hc-worker.sh reads the conductor's herdr.space label
-# (hc get <conductor> --json), reserves the run's session (HC_SESSION or "default"), space,
+# Space and tabs. At the run's first launch or start, hc-worker.sh reads the conductor's herdr.space
+# label (hc get <conductor> --json), reserves the run's session (HC_SESSION or "default"), space,
 # conductor and the worker's starting entry in <run>/workers.json under the lock before spawning,
 # then checks that the recorded conductor (if live) carries herdr.pinned=1 and sets it if not. A
 # failed pin never fails a launch (recorded as pinned: false and retried on the next launch).
@@ -26,7 +26,7 @@
 # "run <run slug>" (or --workspace-label). Later launches and later sessions reuse the recorded
 # space; any call from a different hc session exits 64 (other_session) before any hc or process
 # action. Each worker runs in its own terminal labelled orch.run, orch.id, herdr.space and
-# herdr.tab=orch-<run tag>-<id>, then best-effort renamed with `herdr-app do tab.rename`; tab_named
+# herdr.tab=orch-<run tag>-<id>, then best-effort renamed with "herdr-app do tab.rename"; tab_named
 # records whether the app window accepted the rename, and status retries unnamed tabs (and an
 # unnamed new space).
 #
@@ -43,36 +43,85 @@
 #   worker ended. A killed terminal, Ctrl+C or TERM stops the whole group: TERM, then KILL after 5 s.
 #   The runner stays alive after the worker ends so the tab keeps its final status until close
 #   (a program's status clears when it exits).
+# start (mode B) starts an interactive agent as its terminal's own program. The terminal runs
+#   out/<id>.launch.sh (mode 600: it can hold secrets), which exports each --env item, unsets
+#   HC_TERMINAL_ID, and execs the kind's program (claude, codex, pi or agy, found on the PATH the
+#   --env items leave) with the args file as argv. An args file holds one argument per line, passed
+#   as is: each line is exactly the characters the agent receives (no shell quoting or expansion;
+#   quotes stay); empty lines are skipped. Codex gets --no-daemon first, so its commands run inside
+#   hc. --env values never go on hc's command line or into this script's JSON. start creates the
+#   report's folder.
+#   Ready comes from the agent's own status (hc get), in start and in ready: idle or done is ready
+#   (0); blocked is a dialog (5, with the bottom 40 rows of the screen); no such report in time is 3.
+#   A blocked agent gets 3 s to change first, once a call, since keys may just have answered it.
+#   Codex: its "Trust this folder?" reports no status, so with no report, idle or done its screen is
+#   read too. An option list with one option selected above a key line naming enter or esc is a
+#   dialog (5) once a second read 1 s later still shows it. Codex also works for a moment right
+#   after it starts, so it is ready only once its status has stood for 3 s.
+# prompt sends --text-file (at most 100000 bytes) to a ready agent and waits for the turn. To an
+#   idle agent it sends with "hc send --if idle" (hc checks and types in one call). To a done agent
+#   (every agent after its first turn) it looks with hc get, then sends plainly. Nothing is sent to
+#   an agent that is blocked (5), or working, in error or silent (3); for Codex a dialog on screen
+#   is 5. hc's own refusals count the same: blocked (exit 9) is 5, a status mismatch (exit 10) is 3.
+#   All of these say delivered false. A refused prompt opens no turn, and wait refuses until one is
+#   delivered (ready, then the same prompt again), except that a turn already open stays open for
+#   wait. hc holds a send while a person is mid-draft, for up to about 90 s inside --timeout, and
+#   then types it after the draft: the hold delays the prompt, it does not protect it.
+#   The turn: hc counts a turn each time the agent's status leaves working. The turn is done (0)
+#   when the count has passed its value at the send, the agent is not working, and the --report file
+#   was written since the send. Blocked mid-turn is 5 with delivered true: answer with keys, then
+#   wait. A turn that ended without the report is not final at once, because an agent can end its
+#   turn while a command runs in the background and start a new turn when it ends (Antigravity
+#   does). It gets --grace (default 300000 ms), counted from the later of the send and the agent's
+#   last status change, and again from every look (one a second) that finds a background task in the
+#   bottom five rows of its screen (BG_TASK_RE: Antigravity's "1 task(s)"). Working again within the
+#   grace continues the wait; the grace passing with the agent not working is 6, with the screen.
+#   --timeout running out first is 3 with delivered true: wait again.
+# wait (mode B) follows the delivered turn the same way, with its own --timeout and --grace.
+# keys presses keys (hc key names: enter, esc, down, ctrl+c...) in a mode B agent's terminal, to
+#   answer a dialog. A name hc does not know is 64.
+# Session ids (mode B) come from the agent's open files, the pids being those hc get shows, and
+#   only when exactly one id fits. Claude: its open /tmp/claude-<uid>/<cwd-slug>/<session-id>/tasks
+#   folder. Codex: its open rollout whose first line has no parent thread (a sub-agent's has one);
+#   without one, at the end of a turn, the checkout's only Codex rollout written since the agent
+#   started, and two such rollouts leave it null with session_ambiguous true. Pi and Antigravity: an
+#   open sessions/<slug>/<time>_<id>.jsonl or conversations/<id>.db, if they keep one open; else null.
 # wait (mode A) blocks until the exit record lands or the worker is stopped or lost. It never stops
 #   a worker, except one whose terminal and supervisor are both gone.
 # state writes out/<id>.mark; the live runner polls marks throughout its lifetime and emits that
 #   OSC 7501 status (blocked with kind=question), since hc has no call that sets another terminal's
 #   status. Records shown in the registry only once hc get confirms the new status; otherwise exits 1
-#   (state_not_shown) with shown unchanged.
-# status reports what hc get says now (state, status, pid, exit_code) alongside the registry entry,
-#   supervisor_alive and pane_present, and retries best-effort naming for unnamed tabs.
-# close marks the worker closing, kills the verified runner terminal (hc kill), stops the verified
-#   process group (TERM, KILL after 5 s), stops any leftover own-uid process whose /proc/*/environ
-#   carries the worker terminal's HC_SCOPE (never the conductor's, another worker's, or a live
-#   unowned terminal's scope), removes the verified terminal (hc rm), verifies, and marks it closed.
+#   (state_not_shown) with shown unchanged. Mode A only: a mode B agent reports its own state.
+# status reports what hc get says now (state, status, pid, exit_code) alongside the registry entry
+#   and pane_present, with supervisor_alive and exit_record (mode A) or hc's turn count and
+#   report_written_this_turn (mode B), and retries best-effort naming for unnamed tabs.
+# close marks the worker closing, kills the verified terminal (hc kill: a hangup, then more), stops
+#   the verified process group (mode A: TERM, KILL after 5 s), stops any leftover own-uid process
+#   whose /proc/*/environ carries the worker terminal's HC_SCOPE (never the conductor's, another
+#   worker's, or a live unowned terminal's scope), removes the verified terminal (hc rm), verifies,
+#   and marks it closed. For a mode B agent the hangup ends the agent, and the scope sweep stops what
+#   it detached (Claude's Bash tool detaches its commands). A mode B Codex runs no companion, so its
+#   close gives no codex_cleanup.
 #   A close that failed or was cut short leaves closing and runs again. close --all carries on
 #   through every recorded worker after a per-worker hc error, returning all results and exiting 1
 #   if any failed (leaving failed workers closing). This script never closes a space or tab itself
 #   and never kills a terminal without the run's orch.run label and recorded pid.
-# Mode B (start, ready, keys, prompt, mcp) is not built yet and exits 64 with error.code not_built.
+# mcp is not built yet and exits 64 with error.code not_built.
 #
 # Ownership. The registry <run>/workers.json records the canonical run path and hc session; a
 # registry from another run (foreign_registry) or another hc session (other_session) is refused.
 # A stored terminal counts as ours only while hc get shows the recorded pid and orch.run=<run tag>,
 # and counts as present while its state is live (a lost kept terminal comes back as a shell at the
-# same address with another pid). A process group counts as ours only while its pgid is an integer
+# same address with another pid). Mode B checks that in the same call, before every send, key press
+# and screen read. A process group counts as ours only while its pgid is an integer
 # >= 2 and its leader has the recorded start time, checked again before every delayed signal.
 # Terminal names carry the run: <run slug>-<4 hex of the run path>-<id>-<harness>, at most 32 chars.
 #
 # Lifecycle (the registry's state). Mode A: starting, running, then finished (exit record, no stop
 # signal), stopped (exit record after a killed terminal, Ctrl+C or TERM) or lost (the supervisor died
-# without a record). Then closing, then closed. closed is final; closing, finished, stopped and lost
-# change only to closing or closed.
+# without a record). Mode B: starting, ready, working, reported (this turn's report is in), settled
+# (the turn ended without it), blocked (a dialog), gone. Then closing, then closed. closed is final;
+# closing, finished, stopped, lost and gone change only to closing or closed.
 #
 # Known limits (one developer's tool on one machine; no service manager, no cgroups):
 # - Tab names (and a new run space's name) need the Herdr desktop window open; without it, launch
@@ -90,7 +139,8 @@
 #   startup cleanup or PID capture can act on that replacement.
 # - A runner whose orch.run label was removed by hand is skipped with its live HC_SCOPE, so detached
 #   children it spawned can survive while close still reports closed with pane_closed false.
-# - hc has no conditional kill or rm, leaving a narrow address race between hc get and kill/rm.
+# - hc has no conditional kill, rm, keys or read, and no conditional send for a done agent, leaving
+#   a narrow address race between hc get and the act.
 # - hc kill does not sweep detached processes on Unix; close sweeps own-uid processes carrying the
 #   worker terminal's HC_SCOPE with a narrow PID-reuse window (and misses processes that cleared it).
 # - Tab ids (orch-<4-hex run tag>-<id>) can collide across runs that happen to share a 4-hex tag.
@@ -101,22 +151,41 @@
 #   pane_present false). Its group is the pgid in out/<id>.started.
 # - An exit record that can't be written (a full disk) makes a finished worker lost; its log still
 #   holds the result. A worker that exits in the same instant its terminal ends may record stopped.
+# - Mode B: one conductor prompts an agent at a time; concurrent prompt calls for one worker aren't
+#   supported.
+# - Mode B: nobody types in a worker's tab while the conductor prompts it. hc's draft hold only
+#   delays a send, and a later prompt (to a done agent) is a look, then a send: a turn someone starts
+#   in between receives the text mid-turn.
+# - Mode B: readiness is a snapshot of the agent's own report. Pi reports idle under its welcome
+#   card (a send there still arrives).
+# - Mode B: a Codex dialog is known by its screen alone, and only the shape named above; one drawn
+#   another way reads as not ready (3), or as ready if Codex reports idle behind it.
+# - Mode B: an agent that never reports working after a prompt (the text landed in a draft, say)
+#   reads as a turn that ended without its report: 6 after the grace.
+# - Mode B: a footer that matches BG_TASK_RE while nothing runs holds a report-less turn open until
+#   --timeout (3), never to a wrong 0. Only Antigravity's wording has been seen; an agent that words
+#   its background tasks another way gets the plain grace.
+# - Mode B: out/<id>.launch.sh keeps the --env values on disk (mode 600) after close.
 #
 # Every call prints exactly one JSON object on stdout; "ok" is true exactly when the exit status is 0.
 # Exit status:
-#   0  done. wait: the worker finished by itself (its own status is exit_code).
+#   0  done. wait: the worker finished (mode A: its own status is exit_code; mode B: the turn's report).
 #   1  hc or internal error (error.detail holds hc's error and exit_code), state_not_shown, or close
 #      could not stop a worker.
 #   2  not inside herdr-core (HC_TERMINAL_ID unset, or hc missing: not_in_hc) or a required tool
 #      missing: dispatch with background Bash instead.
-#   3  timeout, nothing changed.
-#   4  gone or stopped: the worker's terminal is gone, the worker was stopped by a signal, or the
-#      worker is closing.
-#   5  (mode B, not built yet) agent at a dialog.
-#   6  (mode B, not built yet) agent settled without writing this turn's report.
+#   3  timeout, nothing changed; start/ready: not ready within the time, or no time left to confirm
+#      what it shows; prompt with delivered false: nothing sent, the agent is working, in error or
+#      silent, or too little time is left (the screen in the JSON); prompt or wait with delivered
+#      true: the turn is still going.
+#   4  gone or stopped: the worker's terminal is gone or no longer runs it, the mode A worker was
+#      stopped by a signal, or the worker is closing.
+#   5  mode B agent at a dialog: the JSON holds the bottom of the screen.
+#   6  mode B agent ended its turn without writing this turn's report, and the grace has passed.
 #   7  mode A worker lost: its supervisor died without an exit record; the exit code is unknown.
-#   64 usage error, unknown or duplicate id, closed worker, foreign registry, other_session, or
-#      not_built.
+#   64 usage error, unknown or duplicate id, closed worker, a wait after an undelivered prompt, a
+#      prompt at a dialog of a turn still open (turn_open), foreign registry, other_session, or
+#      not_built (mcp).
 set -Eeuo pipefail
 
 CONDUCTOR=${HC_TERMINAL_ID:-}
@@ -273,16 +342,14 @@ rename_space() {  # rename_space SPACE_ID LABEL: 0 if renamed, 1 if app unavaila
 
 SUB=${1:-}
 [ $# -gt 0 ] && shift
-case $SUB in
-  start|ready|keys|prompt|mcp) fail 64 not_built "$SUB is not built yet (mode B)" ;;
-esac
+[ "$SUB" != mcp ] || fail 64 not_built "mcp is not built yet"
 RUN="" ID="" LABEL="" CWD="" HARNESS="" CMD_FILE="" KIND="" ARGS_FILE="" REPORT="" TEXT_FILE=""
-TIMEOUT="" STATE="" MESSAGE="" WS_LABEL="" KEYS="" ALL=0
+TIMEOUT="" STATE="" MESSAGE="" WS_LABEL="" KEYS="" PAUSE="" ALL=0
 ENVS=()
 while [ $# -gt 0 ]; do
   case $1 in
     --all) ALL=1; shift; continue ;;
-    --run|--id|--label|--cwd|--harness|--cmd-file|--kind|--args-file|--report|--text-file|--timeout|--state|--message|--workspace-label|--env|--keys)
+    --run|--id|--label|--cwd|--harness|--cmd-file|--kind|--args-file|--report|--text-file|--timeout|--state|--message|--workspace-label|--env|--keys|--grace)
       [ $# -ge 2 ] || fail 64 usage "$1 needs a value" ;;
     *) fail 64 usage "unknown argument: $1" ;;
   esac
@@ -303,6 +370,7 @@ while [ $# -gt 0 ]; do
     --workspace-label) WS_LABEL=$2 ;;
     --env) ENVS+=("$2") ;;
     --keys) KEYS=$2 ;;
+    --grace) PAUSE=$2 ;;
   esac
   shift 2
 done
@@ -321,6 +389,14 @@ parse_timeout() {  # parse_timeout DEFAULT_MS: T from --timeout, decimal millise
   [[ $v =~ ^[0-9]{1,9}$ ]] || fail 64 usage "--timeout takes decimal milliseconds"
   T=$((10#$v))
   ((T >= 100 && T <= 86400000)) || fail 64 usage "--timeout must be 100 to 86400000 ms"
+}
+
+PAUSE_MS=0
+parse_grace() {  # PAUSE_MS from --grace: how long a turn that ended without its report may stay quiet (default 300000)
+  local v=${PAUSE:-300000}
+  [[ $v =~ ^[0-9]{1,9}$ ]] || fail 64 usage "--grace takes decimal milliseconds"
+  PAUSE_MS=$((10#$v))
+  ((PAUSE_MS <= 86400000)) || fail 64 usage "--grace must be 0 to 86400000 ms"
 }
 
 check_id() {
@@ -1192,6 +1268,82 @@ ensure_conductor_pinned() {  # ensure recorded conductor (if live) has herdr.pin
   fi
 }
 
+# ---- reserving and spawning a worker's terminal (both modes)
+
+SPACE="" SPACE_NEW=false SPACE_LABEL="" SPACE_NAMED=null FIRST_LAUNCH=0 AGENT="" TAB="" PANE=""
+reserve_begin() {  # takes the lock, checks the registry and the id, and settles the run's space (SPACE...)
+  local reg_snap cspace
+  lock
+  reg_snap=$(reg_read)
+  check_reg_json "$reg_snap"
+  check_unique_id "$reg_snap"
+  SPACE=$(jq -r '.space // empty' <<< "$reg_snap") SPACE_NEW=false SPACE_LABEL="" SPACE_NAMED=null FIRST_LAUNCH=0
+  if [ -z "$SPACE" ]; then
+    FIRST_LAUNCH=1
+    h get --json "$CONDUCTOR"
+    cspace=$(jq -r '.labels["herdr.space"] // empty' <<< "$HOUT")
+    if [ -n "$cspace" ]; then
+      SPACE=$cspace
+    else
+      SPACE="orch-$RUNTAG"
+      SPACE_NEW=true
+      SPACE_LABEL=${WS_LABEL:-run $SLUG}
+      SPACE_NAMED=false
+    fi
+  fi
+}
+reserve_commit() {  # reserve_commit ENTRY: the starting entry (and on first launch, space/conductor/session), before spawning or pinning
+  if [ "$FIRST_LAUNCH" = 1 ]; then
+    reg_apply --argjson e "$1" --arg sess "$SESSION" --arg sp "$SPACE" --arg cond "$CONDUCTOR" \
+      --argjson sn "$SPACE_NEW" --arg sl "$SPACE_LABEL" --argjson snamed "$SPACE_NAMED" \
+      '.session = $sess | .space = $sp | .conductor = $cond | .pinned = false | .space_new = $sn
+       | .space_label = (if $sl == "" then null else $sl end) | .space_named = $snamed
+       | .workers += [$e]'
+  else
+    reg_apply --argjson e "$1" '.workers += [$e]'
+  fi
+  load_worker
+  CLEANUP_AGENT=$AGENT
+  # Ensure the recorded conductor (if still live) carries herdr.pinned=1; a failed pin never fails a launch.
+  ensure_conductor_pinned
+}
+spawn_terminal() {  # spawn_terminal SCRIPT: the worker's terminal runs "bash SCRIPT"; records PANE, its pid and scope; unlocks
+  local tpid="" hscope="" tab_named=false i
+  h run --bg --json --no-parent --no-notify \
+    --name "$AGENT" \
+    --cwd "$CWD" \
+    --label "orch.run=$RUNTAG" \
+    --label "orch.id=$ID" \
+    --label "herdr.space=$SPACE" \
+    --label "herdr.tab=$TAB" \
+    -- bash "$1"
+  PANE=$(jq -r '.address // empty' <<< "$HOUT")
+  [ -n "$PANE" ] || fail 1 hc_error "hc run returned no terminal address" "$(as_json "$HOUT")"
+  CLEANUP_PANE=$PANE
+
+  for ((i = 0; i < 20; i++)); do
+    h get --json "$PANE"
+    tpid=$(jq -r '.pid // empty' <<< "$HOUT")
+    [[ $tpid =~ ^[0-9]+$ ]] && break
+    sleep 0.1
+  done
+  [[ $tpid =~ ^[0-9]+$ ]] || fail 1 hc_error "hc get $PANE returned no pid" "$(as_json "$HOUT")"
+  hscope=$(proc_scope "$tpid")
+  CLEANUP_SCOPE=$hscope
+
+  if [ "$FIRST_LAUNCH" = 1 ] && [ "$SPACE_NEW" = true ]; then
+    if rename_space "$SPACE" "$SPACE_LABEL"; then
+      reg_apply '.space_named = true'
+    fi
+  fi
+  if rename_tab "$TAB" "$LABEL"; then tab_named=true; fi
+
+  update_worker '{pane_id: $pane, terminal_pid: $tpid, tab_named: $tn,
+    hc_scope: (if $sc == "" then null else $sc end)}' \
+    --arg pane "$PANE" --argjson tpid "$tpid" --argjson tn "$tab_named" --arg sc "$hscope"
+  unlock
+}
+
 cmd_launch() {
   require --run "$RUN" --id "$ID" --label "$LABEL" --cwd "$CWD" --harness "$HARNESS" --cmd-file "$CMD_FILE"
   setup_run
@@ -1209,91 +1361,24 @@ cmd_launch() {
   TOKEN=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
   TAB="orch-$RUNTAG-$ID"
 
-  local reg_snap space space_new=false space_label="" space_named=null first_launch=0 cspace
-  local pane tpid="" hscope="" tab_named=false i entry
+  local pane i entry
 
-  lock
-  reg_snap=$(reg_read)
-  check_reg_json "$reg_snap"
-  check_unique_id "$reg_snap"
-
-  space=$(jq -r '.space // empty' <<< "$reg_snap")
-  if [ -z "$space" ]; then
-    first_launch=1
-    h get --json "$CONDUCTOR"
-    cspace=$(jq -r '.labels["herdr.space"] // empty' <<< "$HOUT")
-    if [ -n "$cspace" ]; then
-      space=$cspace
-    else
-      space="orch-$RUNTAG"
-      space_new=true
-      space_label=${WS_LABEL:-run $SLUG}
-      space_named=false
-    fi
-  fi
-
+  reserve_begin
   rm -f "$PIDF" "$STARTF" "$EXITF" "$MARKF"
   write_runner
 
-  # Reserve the starting entry (and on first launch, space/conductor/session) before spawning or pinning.
   entry=$(jq -cn --arg id "$ID" --arg label "$LABEL" --arg h "$HARNESS" --arg agent "$AGENT" --arg cwd "$CWD" \
     --arg cmd "$CMD_FILE" --arg runner "$RUNNER" --arg log "$LOG" --arg err "$ERRF" --arg tok "$TOKEN" \
-    --arg sp "$space" --arg tab "$TAB" --arg t "$(now)" \
+    --arg sp "$SPACE" --arg tab "$TAB" --arg t "$(now)" \
     '{id: $id, label: $label, harness: $h, mode: "A", agent_name: $agent, checkout: $cwd, cmd_file: $cmd,
       runner: $runner, out_log: $log, out_err: (if $err == "" then null else $err end), token: $tok,
       space: $sp, tab_id: $tab, tab_named: false, pane_id: null, terminal_pid: null,
       hc_scope: null, pgid: null, leader_start: null, state: "starting", exit_code: null,
       stop_signal: null, started_at: $t, ended_at: null, finished_at: null, shown: null}')
 
-  if [ "$first_launch" = 1 ]; then
-    reg_apply --argjson e "$entry" --arg sess "$SESSION" --arg sp "$space" --arg cond "$CONDUCTOR" \
-      --argjson sn "$space_new" --arg sl "$space_label" --argjson snamed "$space_named" \
-      '.session = $sess | .space = $sp | .conductor = $cond | .pinned = false | .space_new = $sn
-       | .space_label = (if $sl == "" then null else $sl end) | .space_named = $snamed
-       | .workers += [$e]'
-  else
-    reg_apply --argjson e "$entry" '.workers += [$e]'
-  fi
-  load_worker
-  CLEANUP_AGENT=$AGENT
-
-  # Ensure the recorded conductor (if still live) carries herdr.pinned=1; a failed pin never fails launch.
-  ensure_conductor_pinned
-
-  h run --bg --json --no-parent --no-notify \
-    --name "$AGENT" \
-    --cwd "$CWD" \
-    --label "orch.run=$RUNTAG" \
-    --label "orch.id=$ID" \
-    --label "herdr.space=$space" \
-    --label "herdr.tab=$TAB" \
-    -- bash "$RUNNER"
-  pane=$(jq -r '.address // empty' <<< "$HOUT")
-  [ -n "$pane" ] || fail 1 hc_error "hc run returned no terminal address" "$(as_json "$HOUT")"
-  CLEANUP_PANE=$pane
-
-  for ((i = 0; i < 20; i++)); do
-    h get --json "$pane"
-    tpid=$(jq -r '.pid // empty' <<< "$HOUT")
-    [[ $tpid =~ ^[0-9]+$ ]] && break
-    sleep 0.1
-  done
-  [[ $tpid =~ ^[0-9]+$ ]] || fail 1 hc_error "hc get $pane returned no pid" "$(as_json "$HOUT")"
-  hscope=$(proc_scope "$tpid")
-  CLEANUP_SCOPE=$hscope
-
-  if [ "$first_launch" = 1 ] && [ "$space_new" = true ]; then
-    if rename_space "$space" "$space_label"; then
-      space_named=true
-      reg_apply '.space_named = true'
-    fi
-  fi
-  if rename_tab "$TAB" "$LABEL"; then tab_named=true; fi
-
-  update_worker '{pane_id: $pane, terminal_pid: $tpid, tab_named: $tn,
-    hc_scope: (if $sc == "" then null else $sc end)}' \
-    --arg pane "$pane" --argjson tpid "$tpid" --argjson tn "$tab_named" --arg sc "$hscope"
-  unlock
+  reserve_commit "$entry"
+  spawn_terminal "$RUNNER"
+  pane=$PANE
 
   for ((i = 0; i < 60; i++)); do
     if read_started; then break; fi
@@ -1331,7 +1416,455 @@ cmd_launch() {
   emit 0 "$(public | jq -c --argjson r "$reported" '. + {reported: $r}')"
 }
 
-# ---- both modes (mode A implemented; mode B not built yet)
+# ---- mode B: interactive agents
+
+# The agent's own status, read with hc get in the same call that acts on it. A terminal counts as
+# the agent's only while hc shows it live with the recorded pid and the run's label (pane_present).
+AGENT_STATUS="" B_TURN=0 B_STATUS_MS=0 B_ADDR="" B_PIDS=""
+term_b() {  # the worker's terminal is ours and live; sets AGENT_STATUS (unknown: no report yet), B_TURN, B_STATUS_MS, B_ADDR, B_PIDS
+  AGENT_STATUS=gone B_TURN=0 B_STATUS_MS=0 B_ADDR="" B_PIDS=""
+  pane_present || return 1
+  AGENT_STATUS=$(jq -r '.status.state // "unknown"' <<< "$HOUT")
+  B_TURN=$(jq -r '.turn // 0 | floor' <<< "$HOUT")
+  B_STATUS_MS=$(jq -r '.status_ms // 0 | floor' <<< "$HOUT")
+  B_ADDR=$(jq -r '.address // empty' <<< "$HOUT")
+  B_PIDS=$(jq -r '[.foreground.pid, .pid] | map(select(type == "number")) | unique | map(tostring) | join(" ")' <<< "$HOUT")
+  [ -n "$B_ADDR" ]
+}
+screen_text() {  # the screen of the worker's terminal, read only while hc shows it as ours (live or finished); else ""
+  local addr
+  terminal_ours_try || return 0
+  addr=$(jq -r '.address // empty' <<< "$HOUT")
+  [ -n "$addr" ] || return 0
+  if hcall read "$addr"; then printf '%s\n' "$HOUT"; fi
+}
+screen_tail() {  # the screen's last 40 rows down to its last row with text: what a result carries and the screen rules read
+  screen_text | awk '{ sub(/[[:space:]]+$/, ""); row[NR] = $0; if ($0 != "") last = NR }
+    END { for (i = (last > 40 ? last - 39 : 1); i <= last; i++) print row[i] }'
+}
+
+report_sig() {  # the report file's identity now: inode, size, modification time (or "absent")
+  local f
+  f=$(wf report)
+  if [ -e "$f" ]; then stat -c '%i:%s:%.9Y' "$f"; else printf absent; fi
+}
+report_fresh() {  # the report is non-empty and was written during the current turn
+  local f
+  f=$(wf report)
+  [ "$(wf turn)" -gt 0 ] && [ -s "$f" ] && [ "$(report_sig)" != "$(wf report_snapshot)" ]
+}
+
+emit_b() {  # emit_b EXIT [SCREEN] [false]: a mode B worker's state as the call's result; false: this prompt was not delivered
+  emit "$1" "$(jq -c --arg st "${AGENT_STATUS:-unknown}" --arg sc "${2:-}" --arg d "${3:-}" \
+    '{id, agent_name, agent_status: $st, state, turn, delivered: (if $d == "false" then false else .delivered end),
+      report_turn, report,
+      report_ready: (.turn > 0 and .report_turn == .turn and .delivered != false), session_id}
+     + (if .session_ambiguous then {session_ambiguous: true} else {} end)
+     + (if $sc == "" then {} else {screen: $sc} end)' <<< "$W")"
+}
+gone_b() { transition gone '{}'; AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
+blocked_b() {  # blocked_b [SCREEN]: at a dialog; the result's screen is SCREEN or a fresh read
+  transition blocked '{}'; AGENT_STATUS=blocked; emit_b 5 "${1:-$(screen_tail)}"
+}
+
+# Codex's "Trust this folder?" reports no status at all, and its hooks review may not either, so for
+# Codex the bottom of the screen is read too: a dialog there is an option list with one option
+# selected ("› 1. ...") above a key line naming enter or esc. Words in the transcript never decide.
+codex_dialog() {  # codex_dialog TEXT: Codex's screen ends in a dialog
+  local -a rows
+  local n last3 last12 keys opts
+  mapfile -t rows < <(sed -e 's/[[:space:]]*$//' -e '/^$/d' <<< "$1")
+  n=${#rows[@]}
+  [ "$n" -gt 0 ] || return 1
+  last3=$((n > 3 ? n - 3 : 0)) last12=$((n > 12 ? n - 12 : 0))
+  keys=$(printf '%s\n' "${rows[@]:last3}") opts=$(printf '%s\n' "${rows[@]:last12}")
+  grep -q -E -i '(^|[^a-z])(enter|esc)([^a-z]|$)' <<< "$keys" && grep -q -E '^ *› *[0-9]+\. ' <<< "$opts"
+}
+
+# A background task the agent still runs shows in the bottom rows of its screen: Antigravity's footer
+# reads "1 task(s) · /tasks". The other wordings are a guess for agents that word it differently.
+BG_TASK_RE='(^|[^0-9A-Za-z])[1-9][0-9]* (task\(s\)|(background|running) (task|shell|command|agent)s?|(task|shell|command|agent)s? (still )?running)'
+bg_task_shown() {  # bg_task_shown TEXT: the bottom five rows of the screen show a background task
+  local rows
+  rows=$(sed -e 's/[[:space:]]*$//' -e '/^$/d' <<< "$1" | tail -n 5)
+  grep -q -E -i -- "$BG_TASK_RE" <<< "$rows"
+}
+
+# Session ids come from the agent's own open files (the pids hc get shows), and only when exactly
+# one id fits. Claude: its /tmp/claude-<uid>/<cwd-slug>/<session-id>/tasks folder. Codex: its open
+# rollout whose session_meta has no parent thread (a sub-agent's rollout has one). Pi and Antigravity:
+# an open session file or conversation database, if they hold one open.
+UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+open_files() {  # open_files PID...: what the processes' open file descriptors point at (own uid only)
+  local p
+  for p in "$@"; do
+    [[ $p =~ ^[0-9]+$ ]] && [ -O "/proc/$p" ] || continue
+    command find "/proc/$p/fd" -maxdepth 1 -type l -printf '%l\n' 2> /dev/null || true
+  done
+}
+session_from_files() {  # the agent's session id from its open files: exactly one, or nothing
+  local files ids="" f pids
+  read -ra pids <<< "$B_PIDS"
+  [ ${#pids[@]} -gt 0 ] || return 0
+  files=$(open_files "${pids[@]}" | sort -u)
+  [ -n "$files" ] || return 0
+  case $(wf harness) in
+    claude) ids=$(sed -n -E "s#^.*/claude-$(id -u)/[^/]+/($UUID_RE)/tasks\$#\\1#p" <<< "$files" | sort -u) ;;
+    codex)
+      ids=$(sed -n -E "\\#/sessions/.*/rollout-[^/]*-$UUID_RE\\.jsonl\$#p" <<< "$files" |
+        while IFS= read -r f; do
+          head -n 1 "$f" 2> /dev/null | jq -r 'select(.type == "session_meta" and .payload.parent_thread_id == null
+            and (.payload.source | type) == "string") | .payload.id // empty' 2> /dev/null || true
+        done | sed '/^$/d' | sort -u) ;;
+    pi) ids=$(sed -n -E "s#^.*/sessions/[^/]+/[^/]*_($UUID_RE)\\.jsonl\$#\\1#p" <<< "$files" | sort -u) ;;
+    agy) ids=$(sed -n -E "s#^.*/conversations/($UUID_RE)\\.db(-wal|-shm)?\$#\\1#p" <<< "$files" | sort -u) ;;
+  esac
+  case $ids in ''|*$'\n'*) ;; *) printf '%s' "$ids" ;; esac
+}
+codex_rollout_session() {  # the checkout's Codex rollout ids written since the agent started: one id, "many" or nothing
+  local dir since ids
+  dir=${CODEX_HOME:-$HOME/.codex}/sessions
+  since=$(wf started_ms)
+  [ -d "$dir" ] && [ -n "$since" ] || return 0
+  # Written since the start, to the millisecond: a resumed session appends to its old file.
+  # No step may exit non-zero (pipefail and the ERR trap): none found is an empty answer, not an error.
+  ids=$({ command find "$dir" -name 'rollout-*.jsonl' -printf '%T@ %p\n' 2> /dev/null || true; } |
+    awk -v s="$since" '$1 * 1000 >= s { sub(/^[^ ]+ /, ""); print }' |
+    while IFS= read -r f; do
+      head -n 1 "$f" 2> /dev/null | jq -r --arg c "$(wf checkout)" \
+        'select(.type == "session_meta" and .payload.cwd == $c and .payload.originator == "codex-tui"
+                and .payload.parent_thread_id == null) | .payload.id' 2> /dev/null || true
+    done | sed '/^$/d' | sort -u)
+  case $ids in
+    '') ;;
+    *$'\n'*) printf many ;;
+    *) printf '%s' "$ids" ;;
+  esac
+}
+session_fill() {  # session_fill [rollout]: record the agent's session id once it is known as this agent's
+  # The open files decide. Without them, a Codex agent whose turn has ended (rollout) takes the id of
+  # the checkout's one rollout written since its start; two such rollouts (two Codex agents in one
+  # checkout) leave it unset and mark it session_ambiguous. A lookup never fails the call.
+  local found
+  found=$(session_from_files 2> /dev/null) || found=""
+  if [ -z "$found" ] && [ "${1:-}" = rollout ] && [ "$(wf harness)" = codex ] &&
+    [ -z "$(wf session_id)" ] && [ "$(wf session_ambiguous)" != true ]; then
+    found=$(codex_rollout_session)
+    if [ "$found" = many ]; then
+      found=""
+      update_worker '{session_ambiguous: true}'
+    fi
+  fi
+  if [ -n "$found" ] && [ "$found" != "$(wf session_id)" ]; then
+    update_worker '{session_id: $s} + (if .session_ambiguous then {session_ambiguous: false} else {} end)' --arg s "$found"
+  fi
+}
+
+# A call has one deadline, set when it starts. A confirmation must fit in what is left, with READ_MS
+# for the read that ends it; in_time checks the deadline again just before each final answer.
+READ_MS=250
+in_time() { [ "$(now_ms)" -le "$1" ]; }   # in_time DEADLINE_MS
+BLOCKED_SEEN=0
+unblock_grace() {  # unblock_grace DEADLINE_MS: 0 waited (look again), 1 already used in this call, 2 no room for it
+  # Right after keys answer a dialog the agent can still report blocked: allow 3 s for a change, once.
+  local i
+  [ "$BLOCKED_SEEN" = 0 ] || return 1
+  [ "$(($1 - $(now_ms)))" -ge "$((3000 + READ_MS))" ] || return 2
+  BLOCKED_SEEN=1
+  for ((i = 0; i < 12; i++)); do
+    sleep 0.25
+    term_b || return 0
+    [ "$AGENT_STATUS" = blocked ] || return 0
+  done
+  return 0
+}
+wait_working() {  # wait_working DEADLINE_MS: hc wait while the agent works, at most 30 s and never past the deadline
+  local left slice t0
+  t0=$(now_ms)
+  left=$(($1 - t0))
+  slice=$((left < 30000 ? left : 30000))
+  [ "$slice" -ge 100 ] || return 0
+  if ! hcall wait --json "$B_ADDR" --timeout "$(printf '%d.%03d' $((slice / 1000)) $((slice % 1000)))"; then
+    case $(herr_kind) in
+      not_found|finished) ;;
+      *) [ "$HSTATUS" = 3 ] || [ "$HSTATUS" = 11 ] || hc_fail wait ;;
+    esac
+  fi
+  # hc wait returns at once for anything but working; a quick return is never a reason to spin.
+  [ "$(($(now_ms) - t0))" -ge 250 ] || nap 250 "$1"
+}
+
+not_ready_b() {  # not_ready_b [SCREEN]: start or ready ends with 3 (not ready in time, or no room left to confirm it)
+  [ "$(wf turn)" != 0 ] || transition starting '{}'
+  emit_b 3 "${1:-$(screen_tail)}"
+}
+
+startup_settle() {  # startup_settle DEADLINE_MS: ready (0), at a dialog (5), gone (4) or not ready in time (3)
+  local dialog=0 was_dialog text="" g need left
+  while :; do
+    # Every pass starts unconfirmed: only a Codex dialog read on the pass right after one confirms it.
+    was_dialog=$dialog dialog=0 text=""
+    term_b || gone_b
+    [ -n "$(wf session_id)" ] || session_fill
+    if [ "$(wf harness)" = codex ] && [[ $AGENT_STATUS =~ ^(unknown|idle|done)$ ]]; then
+      text=$(screen_tail)
+      if codex_dialog "$text"; then
+        # A dialog counts once a read a full second later still shows it: right after keys answer
+        # one, the first read can still show it.
+        if [ "$was_dialog" = 1 ]; then in_time "$1" || not_ready_b "$text"; blocked_b "$text"; fi
+        [ "$(($1 - $(now_ms)))" -ge "$((1000 + READ_MS))" ] || not_ready_b "$text"
+        dialog=1
+        nap 1000 "$1"
+        continue
+      fi
+    fi
+    case $AGENT_STATUS in
+      blocked)
+        g=0; unblock_grace "$1" || g=$?
+        case $g in 0) continue ;; 2) not_ready_b ;; *) in_time "$1" || not_ready_b; blocked_b ;; esac ;;
+      idle|done)
+        if [ "$(wf harness)" != codex ]; then in_time "$1" || not_ready_b; transition ready '{}'; emit_b 0; fi
+        # Codex works for a moment right after it starts: ready once its status has stood for 3 s.
+        need=$((3000 - ($(now_ms) - B_STATUS_MS)))
+        if [ "$need" -le 0 ]; then in_time "$1" || not_ready_b "$text"; transition ready '{}'; emit_b 0; fi
+        [ "$(($1 - $(now_ms)))" -ge "$((need + READ_MS))" ] || not_ready_b "$text"
+        nap "$need" "$1"
+        continue ;;
+    esac
+    left=$(($1 - $(now_ms)))
+    [ "$left" -ge 100 ] || not_ready_b "$text"
+    # hc wait returns at once unless the agent reports working, so only then; else look again shortly.
+    if [ "$AGENT_STATUS" = working ]; then wait_working "$1"; else nap 500 "$1"; fi
+  done
+}
+
+settle_b() {  # settle_b DEADLINE_MS: after a delivered prompt, until the turn ends with its report, a dialog, or time is up
+  # hc's turn counter goes up each time the status leaves working; hc_turn is its value when the
+  # prompt went in. The turn has ended once the counter is above it and the agent is not working.
+  # A turn that ended without its report is not final yet: an agent can end its turn while a
+  # background command runs and start a new one when it ends. It gets PAUSE_MS, counted from the
+  # later of the prompt and its last status change, and again from every look that finds a
+  # background task on screen, to work again or write the report.
+  local base anchor text g
+  base=$(wf hc_turn) anchor=$(wf prompted_ms)
+  [[ $base =~ ^[0-9]+$ ]] || base=0
+  [[ $anchor =~ ^[0-9]+$ ]] || anchor=0
+  while :; do
+    term_b || gone_b
+    [ -n "$(wf session_id)" ] || session_fill
+    case $AGENT_STATUS in
+      blocked)
+        g=0; unblock_grace "$1" || g=$?
+        case $g in 0) continue ;; 2) emit_b 3 ;; *) in_time "$1" || emit_b 3; blocked_b ;; esac ;;
+      working)
+        [ "$(($1 - $(now_ms)))" -ge 100 ] || emit_b 3
+        wait_working "$1"
+        continue ;;
+    esac
+    # idle, done, error, or no report at all
+    if [ "$B_TURN" -gt "$base" ] && report_fresh; then
+      in_time "$1" || emit_b 3
+      session_fill rollout
+      transition reported '{report_turn: .turn}'
+      emit_b 0
+    fi
+    [ "$B_STATUS_MS" -le "$anchor" ] || anchor=$B_STATUS_MS
+    text=$(screen_tail)
+    if bg_task_shown "$text"; then anchor=$(now_ms); fi
+    if [ "$(($(now_ms) - anchor))" -ge "$PAUSE_MS" ]; then
+      in_time "$1" || emit_b 3
+      session_fill rollout
+      transition settled '{}'
+      emit_b 6 "$text"
+    fi
+    [ "$(($1 - $(now_ms)))" -ge 100 ] || emit_b 3
+    nap 1000 "$1"
+  done
+}
+
+NATIVE=()
+read_args() {  # one argument per line, passed as is; empty lines are skipped, a trailing CR dropped
+  local line
+  NATIVE=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    [ -z "$line" ] || NATIVE+=("$line")
+  done < "$ARGS_FILE"
+}
+write_launcher() {  # out/<id>.launch.sh: the agent's environment and argv, so neither goes on hc's command line
+  local e prog=$KIND
+  rm -f "$LAUNCHER"
+  (
+    umask 077
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf '# Launcher of mode B worker %s, written by hc-worker.sh start. It can hold secrets (--env).\n' "$ID"
+      for e in "${ENVS[@]}"; do printf 'export %s=%q\n' "${e%%=*}" "${e#*=}"; done
+      # The agent must not act as its own terminal towards hc; HC_SCOPE stays, close finds leftovers by it.
+      printf 'unset HC_TERMINAL_ID\n'
+      # The program is found on the PATH set above. Codex runs its commands outside hc without --no-daemon.
+      printf 'exec %q' "$prog"
+      [ "$KIND" != codex ] || printf ' --no-daemon'
+      for e in "${NATIVE[@]}"; do printf ' %q' "$e"; done
+      printf '\n'
+    } > "$LAUNCHER"
+  )
+}
+
+cmd_start() {
+  require --run "$RUN" --id "$ID" --label "$LABEL" --cwd "$CWD" --kind "$KIND" --args-file "$ARGS_FILE" --report "$REPORT"
+  setup_run
+  check_id
+  case $KIND in
+    claude|pi|agy) parse_timeout 60000 ;;
+    codex) parse_timeout 120000 ;;   # Codex starts its MCP servers first
+    *) fail 64 usage "--kind must be claude, codex, pi or agy" ;;
+  esac
+  [ -d "$CWD" ] || fail 64 usage "--cwd is not a directory: $CWD"
+  [ -f "$ARGS_FILE" ] || fail 64 usage "--args-file not found: $ARGS_FILE"
+  local e n=0
+  for e in "${ENVS[@]}"; do
+    n=$((n + 1))
+    # The item is not echoed: its value can be a secret.
+    [[ $e =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || fail 64 usage "--env takes KEY=VALUE (--env item $n does not)"
+  done
+  CWD=$(cd "$CWD" && pwd -P)
+  REPORT=$(abs "$REPORT")
+  mkdir -p "$(dirname "$REPORT")" || fail 64 usage "cannot create the report's folder: $(dirname "$REPORT")"
+  read_args
+  mkdir -p "$OUT"
+  LAUNCHER=$OUT/$ID.launch.sh
+  AGENT=$(agent_name "$KIND")
+  TAB="orch-$RUNTAG-$ID"
+  local entry
+
+  reserve_begin
+  write_launcher
+  entry=$(jq -cn --arg id "$ID" --arg label "$LABEL" --arg k "$KIND" --arg agent "$AGENT" --arg cwd "$CWD" \
+    --arg report "$REPORT" --arg launcher "$LAUNCHER" --arg sp "$SPACE" --arg tab "$TAB" \
+    --arg t "$(now)" --argjson ms "$(now_ms)" \
+    '{id: $id, label: $label, harness: $k, mode: "B", agent_name: $agent, checkout: $cwd, report: $report,
+      launcher: $launcher, session_id: null, space: $sp, tab_id: $tab, tab_named: false, pane_id: null,
+      terminal_pid: null, hc_scope: null, state: "starting", turn: 0, hc_turn: null, delivered: null,
+      report_turn: null, report_snapshot: null, prompted_at: null, prompted_ms: null, started_at: $t, started_ms: $ms}')
+  reserve_commit "$entry"
+  spawn_terminal "$LAUNCHER"
+  # The agent is recorded with its terminal, pid and scope. From here an error or a signal in this
+  # call must not end it: close does that.
+  CLEANUP_AGENT="" CLEANUP_PANE="" CLEANUP_PGID="" CLEANUP_LSTART="" CLEANUP_SCOPE=""
+  startup_settle "$(($(now_ms) + T))"
+}
+
+mode_b_worker() {  # the current worker is an open mode B worker
+  [ "$(wf mode)" = B ] || fail 64 usage "$SUB is for mode B workers; $ID is mode A"
+  [ "$(wf state)" != closed ] || fail 64 closed "worker $ID is closed"
+  case $(wf state) in gone|closing) AGENT_STATUS=gone; emit_b 4 ;; esac
+}
+delivered() { jq -r .delivered <<< "$W"; }   # true, false (the last prompt was refused) or null (none yet)
+
+cmd_ready() {
+  require --run "$RUN" --id "$ID"
+  setup_run
+  parse_timeout 60000
+  local deadline=$(($(now_ms) + T))
+  load_worker
+  mode_b_worker
+  [ "$(delivered)" != true ] ||
+    fail 64 usage "ready is for an agent with no delivered prompt (the first, or one refused at a dialog); after a delivered prompt use wait"
+  startup_settle "$deadline"
+}
+
+cmd_keys() {
+  require --run "$RUN" --id "$ID" --keys "$KEYS"
+  setup_run
+  load_worker
+  mode_b_worker
+  local keys k
+  read -ra keys <<< "$KEYS"
+  [ ${#keys[@]} -gt 0 ] || fail 64 usage "--keys needs at least one key name"
+  for k in "${keys[@]}"; do [[ $k != -* ]] || fail 64 usage "--keys takes key names (enter, esc, down), not options: $k"; done
+  term_b || gone_b
+  if ! hcall keys --json "$B_ADDR" "${keys[@]}"; then
+    case $(herr_kind) in
+      invalid_params) fail 64 usage "hc refused the keys: $(jq -r '.error.message // "unknown key"' <<< "$HERR" 2> /dev/null || true)" ;;
+      not_found|finished) gone_b ;;
+      *) [ "$HSTATUS" != 3 ] && [ "$HSTATUS" != 11 ] || gone_b; hc_fail keys ;;
+    esac
+  fi
+  emit 0 "$(jq -c --arg k "$KEYS" '{id, agent_name, state, keys: $k}' <<< "$W")"
+}
+
+BEFORE="" BEFORE_STATE=""
+refuse_b() {  # refuse_b EXIT [STATE] [SCREEN]: nothing was sent and no turn opened; the record goes back to before this prompt
+  transition "${2:-$BEFORE_STATE}" '$b' --argjson b "$BEFORE"
+  emit_b "$1" "${3:-}" false
+}
+
+cmd_prompt() {
+  require --run "$RUN" --id "$ID" --text-file "$TEXT_FILE"
+  setup_run
+  parse_timeout 7000000
+  parse_grace
+  local deadline=$(($(now_ms) + T)) open=false text="" cond=() ht
+  load_worker
+  mode_b_worker
+  [ -f "$TEXT_FILE" ] || fail 64 usage "--text-file not found: $TEXT_FILE"
+  [ -s "$TEXT_FILE" ] || fail 64 usage "--text-file is empty: $TEXT_FILE"
+  [ "$(stat -c %s "$TEXT_FILE")" -le 100000 ] ||
+    fail 64 usage "--text-file is over 100000 bytes: put the text in a file and name it in the prompt"
+  term_b || gone_b
+  # A prompt that is refused opens no turn: the record goes back to before it. With no turn open
+  # that is delivered false, so no wait can take an earlier turn's report for this prompt's. A turn
+  # this script opened and has not seen end stays as it is, so a wait still finds it; the result
+  # says delivered false either way.
+  if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked)$ ]]; then open=true; fi
+  BEFORE_STATE=$(wf state)
+  BEFORE=$(jq -c --argjson o "$open" '{turn, hc_turn, report_snapshot, prompted_at, prompted_ms, delivered: $o}' <<< "$W")
+  if [ "$(wf harness)" = codex ] && [[ $AGENT_STATUS =~ ^(unknown|idle|done)$ ]]; then
+    # A Codex dialog can report no status, or idle: the screen says so. Nothing is sent.
+    text=$(screen_tail)
+    if codex_dialog "$text"; then AGENT_STATUS=blocked; refuse_b 5 blocked "$text"; fi
+  fi
+  case $AGENT_STATUS in
+    blocked)
+      [ "$open" = false ] || fail 64 turn_open "turn $(wf turn) is still open, at a dialog: answer it, then wait"
+      refuse_b 5 blocked "$(screen_tail)" ;;
+    idle) cond=(--if idle) ;;   # checked and sent in one hc call
+    done) ;;                    # hc send --if takes no "done": this look, then a plain send
+    *) refuse_b 3 "" "$(screen_tail)" ;;   # working, error, or no report yet
+  esac
+  # Delivery needs time left: with less than 200 ms nothing is sent (3, delivered false).
+  [ "$((deadline - $(now_ms)))" -ge 200 ] || refuse_b 3
+  # The turn starts before the prompt goes out, so a report written by this turn always counts.
+  transition working '{turn: (.turn + 1), hc_turn: $ht, delivered: true, report_snapshot: $s, prompted_at: $t, prompted_ms: $ms}' \
+    --argjson ht "$B_TURN" --arg s "$(report_sig)" --arg t "$(now)" --argjson ms "$(now_ms)"
+  # hc holds a send while a person is mid-draft (up to about 90 s), then types it after the draft.
+  # The call is never cut short: a send stopped half-way may still arrive.
+  if hcall send --json "${cond[@]}" -- "$B_ADDR" "$(< "$TEXT_FILE")"; then
+    ht=$(jq -r '.turn // empty' <<< "$HOUT" 2> /dev/null || true)
+    [[ $ht =~ ^[0-9]+$ ]] || ht=$B_TURN
+    update_worker '{hc_turn: $ht, prompted_ms: $ms}' --argjson ht "$ht" --argjson ms "$(now_ms)"
+  else
+    case $(herr_kind):$HSTATUS in
+      blocked:*|*:9) AGENT_STATUS=blocked; refuse_b 5 blocked "$(screen_tail)" ;;
+      status_mismatch:*|*:10) term_b || true; refuse_b 3 "" "$(screen_tail)" ;;
+      not_found:*|finished:*|*:3|*:11) transition gone '$b' --argjson b "$BEFORE"; AGENT_STATUS=gone; emit_b 4 "" false ;;
+      *) hc_fail send ;;   # it may still have been typed: the turn stays open, and wait tells
+    esac
+  fi
+  settle_b "$deadline"
+}
+
+wait_b() {
+  [ "$(wf turn)" -gt 0 ] || fail 64 not_prompted "wait follows a delivered prompt; before the first prompt use ready"
+  [ "$(delivered)" != false ] ||
+    fail 64 not_delivered "the last prompt was not delivered (a dialog, or an agent not ready for it): answer the dialog, run ready, then send the same prompt again"
+  parse_timeout 7000000
+  parse_grace
+  settle_b "$(($(now_ms) + T))"
+}
+
+# ---- both modes
 
 cmd_wait() {
   require --run "$RUN" --id "$ID"
@@ -1339,7 +1872,8 @@ cmd_wait() {
   load_worker
   [ "$(wf state)" != closed ] || fail 64 closed "worker $ID is closed"
   if [ "$(wf mode)" = B ]; then
-    fail 64 not_built "mode B wait is not built yet"
+    mode_b_worker
+    wait_b
   fi
   wait_a
 }
@@ -1347,11 +1881,11 @@ cmd_wait() {
 LIVE=null
 ANY_PRESENT=0
 live_json() {  # LIVE: what hc and the process table say now about the current worker; retries unnamed tab
-  local present=false term=null ra=false
+  local present=false term=null ra=false fresh=false
   LIVE=null
   [ "$(wf state)" != closed ] || return 0
   if terminal_ours; then
-    term=$(jq -c '{state, status, pid, exit_code}' <<< "$HOUT")
+    term=$(jq -c --arg m "$(wf mode)" '{state, status, pid, exit_code} + (if $m == "B" then {turn} else {} end)' <<< "$HOUT")
     if [ "$(jq -r '.state // empty' <<< "$HOUT")" = live ]; then
       present=true
       ANY_PRESENT=1
@@ -1359,6 +1893,12 @@ live_json() {  # LIVE: what hc and the process table say now about the current w
         update_worker '{tab_named: true}'
       fi
     fi
+  fi
+  if [ "$(wf mode)" = B ]; then
+    report_fresh && fresh=true
+    LIVE=$(jq -cn --argjson p "$present" --argjson t "$term" --argjson f "$fresh" \
+      '{pane_present: $p} + ($t // {}) + {report_written_this_turn: $f}')
+    return 0
   fi
   read_started || true
   supervisor_alive && ra=true
@@ -1509,34 +2049,46 @@ rm_pane() {  # 0 on success/absent/unowned, 1 on hc error or timeout (PANE_ERR s
 }
 
 close_one() {  # stop and close the current worker; sets CLOSE_RESULT and CLOSE_ERR (never aborts close --all)
-  local worker=not_running scope="" note=null was_live=0 already=false pane_closed=false kill_kind="" i rc=0
+  local worker=not_running scope="" note=null was_live=0 already=false pane_closed=false kill_kind="" i rc=0 PG="" LS=""
   PANE_KILLED=false PANE_REMOVED=false PANE_ERR="" CLOSE_ERR=""
   if [ "$(wf state)" = closed ]; then
     already=true
-  elif [ "$(wf mode)" != A ]; then
-    if [ "$ALL" = 0 ]; then fail 64 not_built "mode B close is not built yet"; fi
-    CLOSE_ERR=$(jq -cn '{code: "not_built", message: "mode B close is not built yet"}')
   else
     # closing first: a wait that sees the worker end from here on reports the close, not a finish, and a
     # close that fails or is cut short leaves closing, so the next close runs all of this again.
     transition closing '{closing_at: $t}' --arg t "$(now)"
-    group_of_worker
-    if [ -z "$PG" ] && [ ! -s "$OUT/$ID.exit" ]; then
+    PG="" LS=""
+    if [ "$(wf mode)" = A ]; then
+      group_of_worker
+      if [ -z "$PG" ] && [ ! -s "$OUT/$ID.exit" ]; then
+        rc=0; terminal_ours_try || rc=$?
+        if [ "$rc" = 0 ] && [ "$(jq -r '.state // empty' <<< "$HOUT")" = live ]; then
+          # Still starting: its supervisor records the group moments after the runner starts.
+          for ((i = 0; i < 50; i++)); do read_started && break; sleep 0.1; done
+          group_of_worker
+        fi
+      fi
+      group_ours "$PG" "$LS" && was_live=1
+    else
+      # Mode B: the agent is the terminal's own program, so hc kill (a hangup, then more) ends it.
+      # It has no supervisor and no recorded group; what it detached is found by its HC_SCOPE below.
       rc=0; terminal_ours_try || rc=$?
       if [ "$rc" = 0 ] && [ "$(jq -r '.state // empty' <<< "$HOUT")" = live ]; then
-        # Still starting: its supervisor records the group moments after the runner starts.
-        for ((i = 0; i < 50; i++)); do read_started && break; sleep 0.1; done
-        group_of_worker
+        was_live=1
+        # The scope is the only way to its detached commands: read it now if start could not.
+        if [ -z "$(wf hc_scope)" ]; then
+          scope=$(proc_scope "$(jq -r '.pid // empty' <<< "$HOUT")")
+          [ -z "$scope" ] || update_worker '{hc_scope: $sc}' --arg sc "$scope"
+        fi
       fi
     fi
-    group_ours "$PG" "$LS" && was_live=1
 
     kill_pane || CLOSE_ERR=$PANE_ERR
     kill_kind=$TERM_KIND
 
-    # The supervisor may have recorded the group just now. The killed terminal stops the worker
-    # through it; stop_group checks the group and finishes the stop if needed.
-    [ -n "$PG" ] || group_of_worker
+    # Mode A: the supervisor may have recorded the group just now. The killed terminal stops the
+    # worker through it; stop_group checks the group and finishes the stop if needed.
+    if [ "$(wf mode)" = A ] && [ -z "$PG" ]; then group_of_worker; fi
     stop_group "$PG" "$LS"
 
     # Sweep detached processes only when hc confirmed the terminal is ours (and stopped) or
@@ -1557,6 +2109,8 @@ close_one() {  # stop and close the current worker; sets CLOSE_RESULT and CLOSE_
       worker=killed
     elif [ "$SCOPE_STOPPED" = stopped ] || [ "$worker" = stopped ] || [ "$was_live" = 1 ]; then
       worker=stopped
+    elif [ "$(wf mode)" = B ]; then
+      worker=agent_gone   # its terminal no longer ran it, and nothing of it was left to stop
     fi
 
     if [ -z "$CLOSE_ERR" ]; then
@@ -1629,7 +2183,11 @@ cmd_close() {
 
 case $SUB in
   launch) cmd_launch ;;
-  start|ready|keys|prompt|mcp) fail 64 not_built "$SUB is not built yet (mode B)" ;;
+  start) cmd_start ;;
+  ready) cmd_ready ;;
+  keys) cmd_keys ;;
+  prompt) cmd_prompt ;;
+  mcp) fail 64 not_built "mcp is not built yet" ;;
   wait) cmd_wait ;;
   status) cmd_status ;;
   state) cmd_state ;;
