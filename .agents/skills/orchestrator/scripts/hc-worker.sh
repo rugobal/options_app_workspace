@@ -94,20 +94,31 @@
 #   gone (4) and every prompt error before the send (a usage error, a closed worker). A refused prompt opens no turn, and wait refuses until one is delivered (ready, then
 #   the same prompt again).
 #   One open turn at a time: a delivered turn stays open until wait resolves it (0, 6 or 4), also
-#   after a prompt or wait that ended in 3 or 5 with delivered true. Until then prompt is 64
+#   after a prompt or wait that ended in 3, 5 or 8 with delivered true. Until then prompt is 64
 #   turn_open with delivered false, sends nothing, and leaves the turn, its hc counter and its
-#   report snapshot alone: wait is the way on. hc holds a send while a person is mid-draft, for up to about 90 s inside --timeout, and
+#   report snapshot alone: wait is the way on. One call types at a time: prompt and mcp hold
+#   out/<id>.claim.lock from their first look through the send and its start check (never through
+#   the turn's wait), and claim the turn in one registry write that checks it is still the one they
+#   saw; a second prompt or mcp meanwhile is 64 turn_open and sends nothing. A refused prompt writes
+#   back only while the worker is still on the turn it saw or claimed.
+#   hc holds a send while a person is mid-draft, for up to about 90 s inside --timeout, and
 #   then types it after the draft: the hold delays the prompt, it does not protect it.
 #   Start check. hc send succeeding says only that the text went in. The turn started (started
 #   true) when hc's own start check saw the agent working, or when within 3 s after it the agent
-#   works or is blocked, or hc's turn count passes its value at the send (a turn that started and
-#   ended between two looks); a report file alone is no start. Otherwise the prompt ends at once
-#   with 8: state unconfirmed, delivered true, started false, report_ready false, and the screen;
-#   the text may sit in a draft or a viewer. An hc send that fails other than as below is 8 too,
-#   with hc's error, unless hc says it typed nothing (then 3, delivered false). An unconfirmed turn
-#   is open: prompt is 64 turn_open and ready 64, so no second prompt overlaps it. wait follows it:
-#   a late start makes it working (started true) and collects it; with no start the grace ends it
-#   (6). started is null before a prompt's send and on records from before the start check.
+#   works, or hc's turn count passes its value at the send together with this turn's report (a
+#   turn that started and ended between two looks). A dialog, a report alone or a terminal that
+#   went away (4) prove nothing. Otherwise the prompt ends at once with 8: state unconfirmed,
+#   delivered true, started false, report_ready false, and the screen; the text may sit in a draft
+#   or a viewer. An hc send that fails other than as below is 8 too, with hc's error, unless hc
+#   says it typed nothing (then 3, delivered false). A turn whose start is not proved stays open:
+#   prompt and mcp are 64 turn_open and ready 64, so no second prompt overlaps it. wait follows it:
+#   the same evidence makes it working (started true) and collects it; with none, the grace ends
+#   wait in 8 again, not 6, until the agent starts, its terminal goes (4) or the worker is closed.
+#   started is false from the claim until a start is seen, and null on records from before the
+#   start check, which settle as before.
+#   A wait writes its turn's outcome only while the worker is still on that turn: once another call
+#   resolved it and a newer turn was claimed, the wait is 64 turn_moved and writes nothing, and a
+#   turn another wait already reported is 0 for it too (never settled over reported).
 #   The turn: hc counts a turn each time the agent's status leaves working. The turn is done (0)
 #   when the count has passed its value at the send, the agent is not working, and the --report
 #   file, a non-empty regular file (a symlink to one counts), was written since the send. Blocked mid-turn is 5 with delivered true: answer with keys, then
@@ -158,7 +169,8 @@
 #   its transcript from `hc read`, dropping leading and trailing `[hc] ` note rows (`[hc]
 #   incomplete: ...`, `[hc] only its screen: ...`). No turn opens, and the registry's lifecycle
 #   state never changes.
-#   Refuses before sending, typing nothing: 64 turn_open while a delivered turn is open; 64
+#   Refuses before sending, typing nothing: 64 turn_open while a delivered turn is open or another
+#   prompt or mcp call types into the worker; 64
 #   agent_working while the agent works; 5 at a dialog (status blocked, or the Codex dialog rule);
 #   3 with not_ready when the screen is not Codex's empty composer (the start rule);
 #   3 on error, no status yet, hc send exit 5 (unavailable, "has not settled", "nothing was typed")
@@ -193,7 +205,7 @@
 #
 # Lifecycle (the registry's state). Mode A: starting, running, then finished (exit record, no stop
 # signal), stopped (exit record after a killed terminal, Ctrl+C or TERM) or lost (the supervisor died
-# without a record). Mode B: starting, ready, working, unconfirmed (a prompt typed, no turn seen:
+# without a record). Mode B: starting, ready, working, unconfirmed (a prompt typed, no start seen:
 # exit 8), reported (this turn's report is in), settled
 # (the turn ended without it), blocked (a dialog), gone. Then closing, then closed. closed is final;
 # closing, finished, stopped, lost and gone change only to closing or closed.
@@ -227,8 +239,8 @@
 #   pane_present false). Its group is the pgid in out/<id>.started.
 # - An exit record that can't be written (a full disk) makes a finished worker lost; its log still
 #   holds the result. A worker that exits in the same instant its terminal ends may record stopped.
-# - Mode B: one conductor prompts an agent at a time; concurrent prompt calls for one worker aren't
-#   supported.
+# - Mode B: one call types into an agent at a time; a concurrent prompt or mcp for one worker is
+#   refused (64 turn_open), sends nothing and leaves the registry as it was.
 # - Mode B: nobody types in a worker's tab while the conductor prompts it. hc's draft hold only
 #   delays a send, and a later prompt (to a done agent) is a look, then a send: a turn someone starts
 #   in between receives the text mid-turn.
@@ -237,10 +249,11 @@
 # - Mode B: a Codex dialog is known by its screen alone, and only the shape named above; one drawn
 #   another way reads as not ready (3), or as ready if Codex reports idle behind it.
 # - Mode B: an agent that takes longer than hc's start check and 3 s more to show its turn reads as
-#   unconfirmed (8); wait then collects it like any turn.
-# - Mode B: the Codex composer and viewer rules read the screen. They match Codex's empty composer as hc
-#   and Herdr captured it, and the viewer footer seen live and in the rust-v0.173.0 source; a Codex
-#   that draws them another way reads as not ready (3), never as ready.
+#   unconfirmed (8); wait then collects it like any turn. A turn too quick to see working that writes
+#   no report proves no start: it stays unconfirmed (8) until the agent works again or is closed.
+# - Mode B: the Codex composer and viewer rules read the screen. They match Codex's empty composer
+#   as hc and Herdr captured it, and the viewer footer seen live and in the rust-v0.173.0 source; a
+#   Codex that draws them another way reads as not ready (3), never as ready.
 # - Mode B: a footer that matches BG_TASK_RE while nothing runs holds a report-less turn open until
 #   --timeout (3), never to a wrong 0. Only Antigravity's wording has been seen; an agent that words
 #   its background tasks another way gets the plain grace.
@@ -268,11 +281,14 @@
 #   5  mode B agent at a dialog: the JSON holds the bottom of the screen.
 #   6  mode B agent ended its turn without writing this turn's report, and the grace has passed.
 #   7  mode A worker lost: its supervisor died without an exit record; the exit code is unknown.
-#   8  prompt typed, but no turn seen after the start check: state unconfirmed, delivered true,
-#      started false. The turn is open: wait for it, never prompt again until it ends.
+#   8  prompt typed (or it may have been), but no start seen: after prompt's start check, or at the
+#      end of wait's grace. state unconfirmed, delivered true, started false. The turn stays open:
+#      wait for it; a second prompt is refused until the agent starts or the worker is closed.
 #   64 usage error, unknown or duplicate id, closed worker, a wait after an undelivered prompt, a
-#      prompt or mcp while a delivered turn is still open (turn_open), mcp while the agent works
-#      (agent_working), an --env item hc owns (env_reserved), foreign registry, or other_session.
+#      prompt or mcp while a delivered turn is still open or another call types (turn_open), a
+#      wait whose turn another call resolved and a newer one claimed (turn_moved), mcp while the
+#      agent works (agent_working), an --env item hc owns (env_reserved), foreign registry, or
+#      other_session.
 set -Eeuo pipefail
 
 CONDUCTOR=${HC_TERMINAL_ID:-}
@@ -1784,13 +1800,14 @@ wait_working() {  # wait_working DEADLINE_MS: hc wait while the agent works, at 
 
 START_MS=3000   # after hc send's own start check (~5 s), how long a prompt still looks for its turn to start
 start_seen() {  # start_seen HC_TURN DEADLINE_MS: 0 once the agent shows a turn after the send, 1 if not within START_MS
-  # A turn shows as working or blocked now, or as hc's turn count past its value at the send (a turn
-  # that started and ended between two looks). A report alone is no start. A gone agent is 4.
+  # A start is a working look, or hc's turn count past its value at the send together with this
+  # turn's report (a turn that started and ended between two looks). A dialog, a report alone or a
+  # terminal that went away prove nothing; a gone agent is 4.
   local until=$(($(now_ms) + START_MS))
   [ "$until" -le "$2" ] || until=$2
   while :; do
     term_b || gone_b
-    if [[ $AGENT_STATUS =~ ^(working|blocked)$ ]] || [ "$B_TURN" -gt "$1" ]; then return 0; fi
+    if [ "$AGENT_STATUS" = working ] || { [ "$B_TURN" -gt "$1" ] && report_fresh; }; then return 0; fi
     [ "$(now_ms)" -lt "$until" ] || return 1
     nap 250 "$until"
   done
@@ -1867,6 +1884,25 @@ startup_settle() {  # startup_settle DEADLINE_MS: ready (0), at a dialog (5), go
   done
 }
 
+TURN_SEEN=0   # the turn this call claimed (prompt) or follows (wait): its lifecycle writes apply only while the worker is on it
+b_commit() {  # b_commit NEW PATCH [jq options...]: move the worker to NEW with PATCH, only while it is still on turn TURN_SEEN
+  # A call overtaken by another (its turn resolved and a newer one claimed) writes nothing and is 64
+  # turn_moved. A reported turn never goes back to settled, and gone, closing and closed stay.
+  local new=$1 patch=$2
+  shift 2
+  reg_apply --arg id "$ID" --arg new "$new" --argjson tn "$TURN_SEEN" "$@" \
+    '(.workers[] | select(.id == $id and .turn == $tn and (.state | IN("gone", "closing", "closed") | not)
+        and (.state != "reported" or $new != "settled"))) |= (. + ('"$patch"') + {state: $new})'
+  reload_worker
+  [ "$(wf turn)" = "$TURN_SEEN" ] ||
+    fail 64 turn_moved "turn $TURN_SEEN was resolved by another call and the worker is on turn $(wf turn): run status"
+  case $(wf state) in
+    "$new") ;;
+    reported) emit_b 0 ;;               # another wait collected this turn first
+    *) AGENT_STATUS=gone; emit_b 4 ;;   # gone, closing or closed
+  esac
+}
+
 settle_b() {  # settle_b DEADLINE_MS: after a delivered prompt, until the turn ends with its report, a dialog, or time is up
   # hc's turn counter goes up each time the status leaves working; hc_turn is its value when the
   # prompt went in. The turn has ended once the counter is above it and the agent is not working.
@@ -1874,22 +1910,25 @@ settle_b() {  # settle_b DEADLINE_MS: after a delivered prompt, until the turn e
   # background command runs and start a new one when it ends. It gets PAUSE_MS, counted from the
   # later of the prompt and its last status change, and again from every look that finds a
   # background task on screen, to work again or write the report.
+  # Every lifecycle write is bound to the turn this call follows (b_commit).
   local base anchor text g
-  base=$(wf hc_turn) anchor=$(wf prompted_ms)
+  base=$(wf hc_turn) anchor=$(wf prompted_ms) TURN_SEEN=$(wf turn)
   [[ $base =~ ^[0-9]+$ ]] || base=0
   [[ $anchor =~ ^[0-9]+$ ]] || anchor=0
   while :; do
     term_b || gone_b
     [ -n "$(wf session_id)" ] || session_fill
-    # An unconfirmed prompt (typed, no turn seen) is started once the agent shows its turn.
-    if [ "$(wf state)" = unconfirmed ] &&
-      { [[ $AGENT_STATUS =~ ^(working|blocked)$ ]] || [ "$B_TURN" -gt "$base" ]; }; then
-      transition working '{started: true}'
+    # A prompt whose start is not proved (started false) starts with a working look, or with hc's
+    # turn count past its value at the send together with this turn's report (a turn too quick to
+    # see). A dialog or a report alone proves nothing.
+    if [ "$(jq -r .started <<< "$W")" = false ] &&
+      { [ "$AGENT_STATUS" = working ] || { [ "$B_TURN" -gt "$base" ] && report_fresh; }; }; then
+      b_commit working '{started: true}'
     fi
     case $AGENT_STATUS in
       blocked)
         g=0; unblock_grace "$1" || g=$?
-        case $g in 0) continue ;; 2) emit_b 3 ;; *) in_time "$1" || emit_b 3; blocked_b ;; esac ;;
+        case $g in 0) continue ;; 2) emit_b 3 ;; *) in_time "$1" || emit_b 3; b_commit blocked '{}'; emit_b 5 "$(screen_tail)" ;; esac ;;
       working)
         [ "$(($1 - $(now_ms)))" -ge 100 ] || emit_b 3
         wait_working "$1"
@@ -1899,7 +1938,7 @@ settle_b() {  # settle_b DEADLINE_MS: after a delivered prompt, until the turn e
     if [ "$B_TURN" -gt "$base" ] && report_fresh; then
       in_time "$1" || emit_b 3
       session_fill rollout
-      transition reported '{report_turn: .turn}'
+      b_commit reported '{report_turn: .turn}'
       emit_b 0
     fi
     [ "$B_STATUS_MS" -le "$anchor" ] || anchor=$B_STATUS_MS
@@ -1910,7 +1949,9 @@ settle_b() {  # settle_b DEADLINE_MS: after a delivered prompt, until the turn e
     elif [ "$(($(now_ms) - anchor))" -ge "$PAUSE_MS" ]; then
       in_time "$1" || emit_b 3
       session_fill rollout
-      transition settled '{}'
+      # A prompt never seen to start stays open (8): its text may still sit in the agent's input.
+      if [ "$(jq -r .started <<< "$W")" = false ]; then b_commit unconfirmed '{}'; emit_b 8 "$text"; fi
+      b_commit settled '{}'
       emit_b 6 "$text"
     fi
     [ "$(($1 - $(now_ms)))" -ge 100 ] || emit_b 3
@@ -2047,9 +2088,28 @@ cmd_keys() {
   emit 0 "$(jq -c --arg k "$KEYS" '{id, agent_name, state, keys: $k}' <<< "$W")"
 }
 
-BEFORE="" BEFORE_STATE=""
-refuse_b() {  # refuse_b EXIT [STATE] [SCREEN]: nothing was sent and no turn opened; the record goes back to before this prompt
-  transition "${2:-$BEFORE_STATE}" '$b' --argjson b "$BEFORE"
+# One call types into a mode B worker at a time: prompt and mcp hold out/<id>.claim.lock (fd 6) from
+# their first look to the end of the send and its start check, never through a turn's long wait.
+claim_input() {
+  exec 6>> "$OUT/$ID.claim.lock"
+  flock -n 6 || fail 64 turn_open "another prompt or mcp call is typing into worker $ID: wait for it, then run status"
+  # Read again under the claim: every check from here sees what the last claim left.
+  reload_worker
+  mode_b_worker
+}
+turn_open_b() {  # a delivered turn is still open: nothing is sent
+  emit 64 "$(b_json "" false | jq -c --arg m "turn $(wf turn) is still open: wait for it (at a dialog: answer it, then wait)" \
+    '{error: {code: "turn_open", message: $m}} + .')"
+}
+REVERT='{"delivered":false}'   # what a refused prompt writes back; once it claimed a turn, the whole record from before
+revert_b() {  # revert_b [STATE]: write REVERT (and STATE) back, only while the worker is on turn TURN_SEEN
+  reg_apply --arg id "$ID" --arg new "${1:-}" --argjson b "$REVERT" --argjson tn "$TURN_SEEN" \
+    '(.workers[] | select(.id == $id and .turn == $tn and (.state | IN("gone", "closing", "closed") | not))) |=
+       (. + $b + (if $new == "" then {} else {state: $new} end))'
+  reload_worker
+}
+refuse_b() {  # refuse_b EXIT [STATE] [SCREEN]: nothing was sent and no turn opened
+  revert_b "${2:-}"
   emit_b "$1" "${3:-}" false
 }
 
@@ -2065,19 +2125,17 @@ cmd_prompt() {
   [ -s "$TEXT_FILE" ] || fail 64 usage "--text-file is empty: $TEXT_FILE"
   [ "$(stat -c %s "$TEXT_FILE")" -le 100000 ] ||
     fail 64 usage "--text-file is over 100000 bytes: put the text in a file and name it in the prompt"
+  claim_input
   term_b || gone_b false
   # One open turn at a time. A delivered turn stays open until wait resolves it (its report, 6, or
   # gone), also after a prompt or wait that timed out or stopped at a dialog. A second prompt then
   # would take over its report snapshot, so it is refused and sends nothing; the turn, its hc
   # counter and its snapshot stay as they are.
-  if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked|unconfirmed)$ ]]; then
-    emit 64 "$(b_json "" false | jq -c --arg m "turn $(wf turn) is still open: wait for it (at a dialog: answer it, then wait)" \
-      '{error: {code: "turn_open", message: $m}} + .')"
-  fi
+  if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked|unconfirmed)$ ]]; then turn_open_b; fi
   # A prompt that is refused opens no turn: the record goes back to before it, with delivered
   # false, so no wait can take an earlier turn's report for this prompt's.
-  BEFORE_STATE=$(wf state)
-  BEFORE=$(jq -c '{turn, hc_turn, report_snapshot, prompted_at, prompted_ms, started, delivered: false}' <<< "$W")
+  TURN_SEEN=$(wf turn)
+  BEFORE=$(jq -c '{turn, hc_turn, report_snapshot, prompted_at, prompted_ms, started, state, delivered: false}' <<< "$W")
   if [ "$(wf harness)" = codex ] && [[ $AGENT_STATUS =~ ^(unknown|idle|done)$ ]]; then
     # A Codex dialog can report no status, or idle: the screen says so. Nothing is sent.
     text=$(screen_tail)
@@ -2094,9 +2152,17 @@ cmd_prompt() {
   esac
   # Delivery needs time left: with less than 200 ms nothing is sent (3, delivered false).
   [ "$((deadline - $(now_ms)))" -ge 200 ] || refuse_b 3
-  # The turn starts before the prompt goes out, so a report written by this turn always counts.
-  transition working '{turn: (.turn + 1), hc_turn: $ht, delivered: true, started: null, report_snapshot: $s, prompted_at: $t, prompted_ms: $ms}' \
-    --argjson ht "$B_TURN" --arg s "$(report_sig)" --arg t "$(now)" --argjson ms "$(now_ms)"
+  # The turn starts before the prompt goes out, so a report written by this turn always counts. The
+  # claim is one write that checks the turn is still the one seen and not open.
+  reg_apply --arg id "$ID" --argjson tn "$TURN_SEEN" --argjson ht "$B_TURN" --arg s "$(report_sig)" --arg t "$(now)" \
+    --argjson ms "$(now_ms)" \
+    '(.workers[] | select(.id == $id and .turn == $tn and (.state | IN("gone", "closing", "closed") | not)
+        and ((.delivered == true and (.state | IN("working", "blocked", "unconfirmed"))) | not))) |=
+       (. + {state: "working", turn: (.turn + 1), hc_turn: $ht, delivered: true, started: false, report_snapshot: $s,
+             prompted_at: $t, prompted_ms: $ms})'
+  reload_worker
+  [ "$(wf turn)" = "$((TURN_SEEN + 1))" ] || turn_open_b
+  TURN_SEEN=$(wf turn) REVERT=$BEFORE
   # hc holds a send while a person is mid-draft (up to about 90 s), then types it after the draft.
   # The call is never cut short: a send stopped half-way may still arrive.
   PROMPT_SENT=1
@@ -2110,25 +2176,26 @@ cmd_prompt() {
     if [ "$hs" = yes ] || start_seen "$ht" "$deadline"; then
       update_worker '{started: true}'
     else
-      # Typed, but no turn: the text may sit in a draft or a viewer. The turn stays open, so no second
-      # prompt overlaps it; wait still collects a late start.
-      transition unconfirmed '{started: false}'
+      # Typed, but no start seen: the text may sit in a draft or a viewer. The turn stays open, so no
+      # second prompt overlaps it; wait still collects a late start.
+      b_commit unconfirmed '{}'
       emit_b 8 "$(screen_tail)"
     fi
   else
     case $(herr_kind):$HSTATUS in
       blocked:*|*:9) AGENT_STATUS=blocked; refuse_b 5 blocked "$(screen_tail)" ;;
       status_mismatch:*|*:10) term_b || true; refuse_b 3 "" "$(screen_tail)" ;;
-      not_found:*|finished:*|*:3|*:11) transition gone '$b' --argjson b "$BEFORE"; AGENT_STATUS=gone; emit_b 4 "" false ;;
+      not_found:*|finished:*|*:3|*:11) revert_b gone; AGENT_STATUS=gone; emit_b 4 "" false ;;
       *)
         # hc says when it typed nothing (an output that has not settled, say): then nothing was sent.
         if hc_nothing_typed; then term_b || true; refuse_b 3 "" "$(screen_tail)"; fi
         # Otherwise it may still have been typed: the turn stays open, unconfirmed, with hc's error.
-        transition unconfirmed '{started: false}'
+        b_commit unconfirmed '{}'
         emit 8 "$(b_json "$(screen_tail)" | jq -c --argjson d "$(hc_detail)" \
           '. + {error: {code: "hc_error", message: "hc send failed: the text may have been typed", detail: $d}}')" ;;
     esac
   fi
+  exec 6>&-   # the claim ends before the turn's wait (an hc wait child would keep it)
   settle_b "$deadline"
 }
 
@@ -2262,6 +2329,7 @@ cmd_mcp() {
   load_worker
   mode_b_worker
   [ "$(wf harness)" = codex ] || fail 64 usage "mcp is for mode B Codex workers; $ID runs $(wf harness)"
+  claim_input
   # No path here changes the lifecycle: a refusal or a gone agent leaves the registry as it was.
   term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
   if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked|unconfirmed)$ ]]; then

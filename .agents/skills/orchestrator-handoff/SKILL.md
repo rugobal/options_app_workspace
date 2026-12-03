@@ -62,7 +62,7 @@ Write `.scratch/orchestrator/next-session-prompt.md`:
 - for tab workers, start the next conductor on the recorded route. On herdr-core use a terminal in the recorded hc session and run `hc-worker.sh status --run "<run>"`. On Herdr run `herdr-worker.sh status --run "<run>"`. Match every uncollected ledger attempt by ID to the registry and its `live` fields. Record each new background task ID in the ledger.
 
   - `finished` (mode A) or `reported` (mode B): collect and check the result (orchestrator §6);
-  - `running` (mode A), or `working` or `unconfirmed` (mode B): a fresh background `wait`;
+  - `running` (mode A), or `working` or `unconfirmed` (mode B): a fresh background `wait`; on its 8, orchestrator §4 herdr-core mode B step 5;
   - `starting` (mode A): its launch never finished; when `live` shows `supervisor_alive` true or an `exit_record`, the worker started, so a fresh `wait`; else `close` it and rerun;
   - For `starting` or `ready` in mode B, run `ready` before the first prompt or after a refused prompt (`delivered: false`). Once `ready` exits 0, send the first `prompt` at turn 0 after any required Codex MCP check, or resend the refused follow-up at a later turn. Use a pass already recorded for this worker. If an earlier hc check might have sent its command without a verified result, close the worker and check a fresh attempt.
   - For `blocked` in mode B, use `ready` if `turn` is 0 or the last prompt was refused (`delivered: false`). Otherwise use `wait` for the open turn. On 5 read the returned `screen` and answer the dialog as §4 directs or leave it to the user. After an answer, repeat the same `ready` or `wait`. When `ready` exits 0, send the first prompt at turn 0 after any outstanding Codex MCP check, or resend the refused follow-up.

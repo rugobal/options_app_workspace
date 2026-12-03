@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -157,6 +158,8 @@ while IFS= read -r line; do
     work) st working; sleep 0.5; echo "report" > "$FAKE_REPORT"; st done ;;
     fast) st working; echo "report" > "$FAKE_REPORT"; st done ;;
     late) sleep 12; st working; sleep 0.5; echo "report" > "$FAKE_REPORT"; st done ;;
+    blockonly) echo "Run this command? y/n"; st blocked permission ;;   # a dialog, never working
+    reportonly) echo "report" > "$FAKE_REPORT" ;;                        # a report, no status change
     noreport) st working; sleep 0.5; st done ;;
     dirreport) st working; rm -rf "$FAKE_REPORT"; mkdir -p "$FAKE_REPORT"; echo x > "$FAKE_REPORT/scratch"; sleep 0.3; st done ;;
     quit) exit 0 ;;
@@ -340,6 +343,42 @@ class HcWorkerTest(unittest.TestCase):
     def worker(self, run_dir, wid):
         reg = json.loads((run_dir / 'workers.json').read_text())
         return next(w for w in reg['workers'] if w['id'] == wid)
+
+    def spawn_script(self, *args, conductor=None, env_extra=None):
+        env = self.base_env.copy()
+        if conductor is not None:
+            env['HC_TERMINAL_ID'] = conductor
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.Popen([str(SCRIPT), *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def finish_script(self, proc, timeout=60):
+        out, err = proc.communicate(timeout=timeout)
+        self.assertEqual(err, '', f'unexpected stderr: {err!r}')
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, f'expected one JSON line, got stdout={out!r}')
+        data = json.loads(lines[0])
+        self.assertEqual(data.get('ok'), proc.returncode == 0, data)
+        return proc.returncode, data
+
+    def park_wrapper(self, run_dir, name, verb):
+        """An hc that holds the first VERB call while <run>/<name>.park exists; returns (env, park, parked)."""
+        park, parked = run_dir / f'{name}.park', run_dir / f'{name}.parked'
+        park.touch()
+        env = self.make_hc_wrapper(
+            run_dir, name,
+            f'if [ "${{1:-}}" = {verb} ] && [ -e {shlex.quote(str(park))} ]; then\n'
+            f'  : > {shlex.quote(str(parked))}\n'
+            f'  while [ -e {shlex.quote(str(park))} ]; do sleep 0.1; done\n'
+            'fi\n'
+            'exec "$REAL_HC" "$@"\n')
+        return env, park, parked
+
+    def wait_file(self, path, timeout=30):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and not path.exists():
+            time.sleep(0.1)
+        return path.exists()
 
     def test_01_no_terminal(self):
         rc, data = self.run_script('status', '--run', str(self.tmp), conductor=None)
@@ -2113,24 +2152,27 @@ class HcWorkerTest(unittest.TestCase):
         self.assertEqual(rc, 64, rd)
         self.assertEqual(self.worker(run_dir, 'P1-2')['state'], 'unconfirmed')
         self.assertEqual(self.received_lines(fdir), ['nothing'])
-        # wait --grace 0 settles it at once (6), and then a prompt goes again.
+        # The grace ends with no start seen: still 8 and still open, so a blind second prompt is refused.
         rc, ws = self.run_script('wait', '--run', str(run_dir), '--id', 'P1-2', '--grace', '0', conductor=cond)
-        self.assertEqual((rc, ws['state']), (6, 'settled'), ws)
-        rc, p2 = self.prompt(run_dir, cond, 'P1-2', 'work')
-        self.assertEqual(rc, 0, p2)
-        self.assertEqual((p2['turn'], p2['report_turn'], p2['started']), (2, 2, True))
+        self.assertEqual((rc, ws['state'], ws['started'], ws['delivered']), (8, 'unconfirmed', False, True), ws)
+        rc, again = self.prompt(run_dir, cond, 'P1-2', 'work')
+        self.assertEqual((rc, again['error']['code']), (64, 'turn_open'), again)
+        # The person sends it from the tab (here a new line): the turn starts, and wait collects it.
+        self.hc('send', '--', self.worker(run_dir, 'P1-2')['pane_id'], 'work')
+        rc, wr = self.run_script('wait', '--run', str(run_dir), '--id', 'P1-2', conductor=cond, timeout=60)
+        self.assertEqual((rc, wr['state'], wr['turn'], wr['report_turn'], wr['started']), (0, 'reported', 1, 1, True), wr)
 
         # A turn that starts and ends before anything samples working still counts: hc's turn count moved.
         rc, p3 = self.prompt(run_dir, cond, 'P1-2', 'fast')
         self.assertEqual(rc, 0, p3)
-        self.assertEqual((p3['state'], p3['turn'], p3['report_turn'], p3['started']), ('reported', 3, 3, True))
+        self.assertEqual((p3['state'], p3['turn'], p3['report_turn'], p3['started']), ('reported', 2, 2, True))
 
         # An agent that pauses past the start check, then starts its turn: 8, and wait collects the late turn.
         rc, pl = self.prompt(run_dir, cond, 'P1-2', 'late')
         self.assertEqual((rc, pl['state'], pl['started']), (8, 'unconfirmed', False), pl)
         rc, wl = self.run_script('wait', '--run', str(run_dir), '--id', 'P1-2', conductor=cond, timeout=60)
         self.assertEqual(rc, 0, wl)
-        self.assertEqual((wl['state'], wl['turn'], wl['report_turn'], wl['started']), ('reported', 4, 4, True))
+        self.assertEqual((wl['state'], wl['turn'], wl['report_turn'], wl['started']), ('reported', 3, 3, True))
 
     def test_35_resumed_codex_session_prompts(self):
         cond = self.start_fake_terminal('cond-p35')
@@ -2183,6 +2225,99 @@ class HcWorkerTest(unittest.TestCase):
         rc, again = self.prompt(run_dir, cond, 'E1-1', 'work')
         self.assertEqual((rc, again['error']['code']), (64, 'turn_open'), again)
         self.assertEqual(self.received_lines(fdir), [])
+
+    def test_37_start_evidence_dialog_report_and_gone(self):
+        cond = self.start_fake_terminal('cond-p37')
+        run_dir = self.make_run('pevidence')
+        rc, data, fdir, _ = self.start_agent(run_dir, cond, 'S1-1')
+        self.assertEqual(rc, 0, data)
+        pane = self.worker(run_dir, 'S1-1')['pane_id']
+        wait = lambda *x: self.run_script('wait', '--run', str(run_dir), '--id', 'S1-1', *x, conductor=cond, timeout=60)
+        # A dialog without any working is no start: 8, then 5 at the dialog, and once it is answered
+        # the grace still ends in 8, not 6.
+        rc, pb = self.prompt(run_dir, cond, 'S1-1', 'blockonly')
+        self.assertEqual((rc, pb['state'], pb['started']), (8, 'unconfirmed', False), pb)
+        rc, wb = wait('--grace', '0')
+        self.assertEqual((rc, wb['state'], wb['started'], wb['delivered']), (5, 'blocked', False, True), wb)
+        rc, _ = self.run_script('keys', '--run', str(run_dir), '--id', 'S1-1', '--keys', 'y enter', conductor=cond)
+        self.assertEqual(rc, 0)
+        rc, wb2 = wait('--grace', '0')
+        self.assertEqual((rc, wb2['state'], wb2['started']), (8, 'unconfirmed', False), wb2)
+        rc, again = self.prompt(run_dir, cond, 'S1-1', 'work')
+        self.assertEqual((rc, again['error']['code']), (64, 'turn_open'), again)
+        self.hc('send', '--', pane, 'work')
+        rc, w1 = wait()
+        self.assertEqual((rc, w1['turn'], w1['report_turn'], w1['started']), (0, 1, 1, True), w1)
+
+        # A fresh report with no status change is no start either, at the prompt or at the grace.
+        rc, pr = self.prompt(run_dir, cond, 'S1-1', 'reportonly')
+        self.assertEqual((rc, pr['state'], pr['started'], pr['report_ready']), (8, 'unconfirmed', False, False), pr)
+        rc, wr = wait('--grace', '0')
+        self.assertEqual((rc, wr['state'], wr['started']), (8, 'unconfirmed', False), wr)
+        self.hc('send', '--', pane, 'work')
+        rc, w2 = wait()
+        self.assertEqual((rc, w2['turn'], w2['report_turn'], w2['started']), (0, 2, 2, True), w2)
+
+        # A record from before the start check (no started) settles as before: 6 after the grace.
+        rc, pn = self.prompt(run_dir, cond, 'S1-1', 'nothing')
+        self.assertEqual(rc, 8, pn)
+        reg_file = run_dir / 'workers.json'
+        reg = json.loads(reg_file.read_text())
+        for w in reg['workers']:
+            if w['id'] == 'S1-1':
+                del w['started']
+                w['state'] = 'working'
+        reg_file.write_text(json.dumps(reg))
+        rc, wn = wait('--grace', '0')
+        self.assertEqual((rc, wn['state'], wn['turn']), (6, 'settled', 3), wn)
+
+        # An agent that goes away is 4, never a start.
+        rc, pq = self.prompt(run_dir, cond, 'S1-1', 'quit')
+        self.assertEqual(rc, 4, pq)
+        self.assertIsNot(pq['started'], True)
+        self.assertIsNot(self.worker(run_dir, 'S1-1').get('started'), True)
+
+    def test_38_competing_prompt_and_stale_wait(self):
+        cond = self.start_fake_terminal('cond-p38')
+        run_dir = self.make_run('pclaim')
+        rc, data, fdir, _ = self.start_agent(run_dir, cond, 'C1-1')
+        self.assertEqual(rc, 0, data)
+        # A second prompt while the first holds the worker's claim, before the first has reserved its
+        # turn: refused, and the registry stays as it was.
+        env, park, parked = self.park_wrapper(run_dir, 'first', 'get')
+        f = run_dir / 'C1-1.first.prompt'
+        f.write_text('work\n')
+        first = self.spawn_script('prompt', '--run', str(run_dir), '--id', 'C1-1', '--text-file', str(f),
+                                  conductor=cond, env_extra=env)
+        self.assertTrue(self.wait_file(parked))
+        before = self.worker(run_dir, 'C1-1')
+        rc, second = self.prompt(run_dir, cond, 'C1-1', 'work')
+        self.assertEqual((rc, second['error']['code'], second['delivered']), (64, 'turn_open', False), second)
+        self.assertEqual(self.worker(run_dir, 'C1-1'), before)
+        park.unlink()
+        rc, p1 = self.finish_script(first)
+        self.assertEqual((rc, p1['turn'], p1['report_turn']), (0, 1, 1), p1)
+        self.assertEqual(self.received_lines(fdir), ['work'])
+
+        # A stale wait: it looked at turn 2, another wait settled turn 2 and a prompt claimed turn 3.
+        # It then writes nothing (64 turn_moved), and turn 3 stays open.
+        rc, p2 = self.prompt(run_dir, cond, 'C1-1', 'noreport', '--timeout', '8000', '--grace', '600000')
+        self.assertEqual((rc, p2['delivered'], p2['turn']), (3, True, 2), p2)
+        env, park, parked = self.park_wrapper(run_dir, 'stale', 'read')
+        stale = self.spawn_script('wait', '--run', str(run_dir), '--id', 'C1-1', '--grace', '0',
+                                  conductor=cond, env_extra=env)
+        self.assertTrue(self.wait_file(parked))
+        rc, w2 = self.run_script('wait', '--run', str(run_dir), '--id', 'C1-1', '--grace', '0', conductor=cond)
+        self.assertEqual((rc, w2['state'], w2['turn']), (6, 'settled', 2), w2)
+        rc, p3 = self.prompt(run_dir, cond, 'C1-1', 'hold', '--timeout', '8000')
+        self.assertEqual((rc, p3['delivered'], p3['turn'], p3['state']), (3, True, 3, 'working'), p3)
+        park.unlink()
+        rc, ws = self.finish_script(stale)
+        self.assertEqual((rc, ws['error']['code']), (64, 'turn_moved'), ws)
+        w = self.worker(run_dir, 'C1-1')
+        self.assertEqual((w['turn'], w['state'], w['delivered']), (3, 'working', True))
+        rc, again = self.prompt(run_dir, cond, 'C1-1', 'work')
+        self.assertEqual((rc, again['error']['code']), (64, 'turn_open'), again)
 
 
 if __name__ == '__main__':
