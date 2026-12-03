@@ -116,9 +116,12 @@
 #   wait in 8 again, not 6, until the agent starts, its terminal goes (4) or the worker is closed.
 #   started is false from the claim until a start is seen, and null on records from before the
 #   start check, which settle as before.
-#   A wait writes its turn's outcome only while the worker is still on that turn: once another call
-#   resolved it and a newer turn was claimed, the wait is 64 turn_moved and writes nothing, and a
-#   turn another wait already reported is 0 for it too (never settled over reported).
+#   wait joins a turn under a brief shared hold of that claim, never while a prompt or mcp is still
+#   sending (64 delivering: wait again once it returns). It writes its turn's outcome only while the
+#   worker is still on that turn: once another call resolved it and a newer turn was claimed, the
+#   wait is 64 turn_moved and writes nothing. A turn another wait reported is final: the wait
+#   returns that result (0). start and ready write their state only while the worker is on the
+#   undelivered turn they began on; a prompt delivered meanwhile makes them 64 turn_open.
 #   The turn: hc counts a turn each time the agent's status leaves working. The turn is done (0)
 #   when the count has passed its value at the send, the agent is not working, and the --report
 #   file, a non-empty regular file (a symlink to one counts), was written since the send. Blocked mid-turn is 5 with delivered true: answer with keys, then
@@ -286,9 +289,10 @@
 #      wait for it; a second prompt is refused until the agent starts or the worker is closed.
 #   64 usage error, unknown or duplicate id, closed worker, a wait after an undelivered prompt, a
 #      prompt or mcp while a delivered turn is still open or another call types (turn_open), a
-#      wait whose turn another call resolved and a newer one claimed (turn_moved), mcp while the
-#      agent works (agent_working), an --env item hc owns (env_reserved), foreign registry, or
-#      other_session.
+#      start or ready overtaken by a delivered prompt (turn_open), a wait while a prompt or mcp still
+#      sends (delivering), a wait whose turn another call resolved and a newer one claimed
+#      (turn_moved), mcp while the agent works (agent_working), an --env item hc owns
+#      (env_reserved), foreign registry, or other_session.
 set -Eeuo pipefail
 
 CONDUCTOR=${HC_TERMINAL_ID:-}
@@ -1619,8 +1623,18 @@ b_json() {  # b_json [SCREEN] [false]: a mode B worker's state as a result; fals
 }
 emit_b() { emit "$1" "$(b_json "${2:-}" "${3:-}")"; }   # emit_b EXIT [SCREEN] [false]
 gone_b() { transition gone '{}'; AGENT_STATUS=gone; emit_b 4 "$(screen_tail)" "${1:-}"; }   # gone_b [false]
-blocked_b() {  # blocked_b [SCREEN]: at a dialog; the result's screen is SCREEN or a fresh read
-  transition blocked '{}'; AGENT_STATUS=blocked; emit_b 5 "${1:-$(screen_tail)}"
+READY_TURN=0   # the undelivered turn start or ready saw at entry: their state writes apply only while the worker is on it
+r_commit() {  # r_commit NEW: start's or ready's state write, only while no prompt has delivered a turn since it began
+  reg_apply --arg id "$ID" --arg new "$1" --argjson tn "$READY_TURN" \
+    '(.workers[] | select(.id == $id and .turn == $tn and .delivered != true
+        and (.state | IN("gone", "closing", "closed") | not))) |= (. + {state: $new})'
+  reload_worker
+  [ "$(wf turn)" = "$READY_TURN" ] && [ "$(delivered)" != true ] ||
+    fail 64 turn_open "a prompt delivered turn $(wf turn) while this check ran: follow it with wait"
+  [ "$(wf state)" = "$1" ] || { AGENT_STATUS=gone; emit_b 4; }   # gone, closing or closed
+}
+blocked_b() {  # blocked_b [SCREEN]: start or ready at a dialog; the result's screen is SCREEN or a fresh read
+  r_commit blocked; AGENT_STATUS=blocked; emit_b 5 "${1:-$(screen_tail)}"
 }
 
 # Codex's "Trust this folder?" reports no status at all, and its hooks review may not either, so for
@@ -1814,12 +1828,13 @@ start_seen() {  # start_seen HC_TURN DEADLINE_MS: 0 once the agent shows a turn 
 }
 
 not_ready_b() {  # not_ready_b [SCREEN]: start or ready ends with 3 (not ready in time, or no room left to confirm it)
-  [ "$(wf turn)" != 0 ] || transition starting '{}'
+  [ "$READY_TURN" != 0 ] || r_commit starting
   emit_b 3 "${1:-$(screen_tail)}"
 }
 
 startup_settle() {  # startup_settle DEADLINE_MS: ready (0), at a dialog (5), gone (4) or not ready in time (3)
   local dialog=0 was_dialog have_still=0 was_still still_prev="" raw="" norm="" text="" read_ok g need left
+  READY_TURN=$(wf turn)
   while :; do
     # Every pass starts unconfirmed: only a Codex dialog or still screen read on the pass right after one confirms it.
     was_dialog=$dialog dialog=0 was_still=$have_still have_still=0 text="" read_ok=0 B_REASON=""
@@ -1849,7 +1864,7 @@ startup_settle() {  # startup_settle DEADLINE_MS: ready (0), at a dialog (5), go
         g=0; unblock_grace "$1" || g=$?
         case $g in 0) continue ;; 2) not_ready_b ;; *) in_time "$1" || not_ready_b; blocked_b ;; esac ;;
       idle|done)
-        if [ "$(wf harness)" != codex ]; then in_time "$1" || not_ready_b; transition ready '{}'; emit_b 0; fi
+        if [ "$(wf harness)" != codex ]; then in_time "$1" || not_ready_b; r_commit ready; emit_b 0; fi
         # Codex works for a moment right after it starts and draws a welcome animation: ready only
         # once its status has stood for 3 s and two raw reads 500 ms apart match (with [hc] notes dropped).
         need=$((3000 - ($(now_ms) - B_STATUS_MS)))
@@ -1867,7 +1882,7 @@ startup_settle() {  # startup_settle DEADLINE_MS: ready (0), at a dialog (5), go
           fi
           if [ "$was_still" = 1 ] && [ "$norm" = "$still_prev" ]; then
             in_time "$1" || not_ready_b "$text"
-            transition ready '{}'
+            r_commit ready
             emit_b 0
           fi
           [ "$(($1 - $(now_ms)))" -ge "$((500 + READ_MS))" ] || not_ready_b "$text"
@@ -1887,12 +1902,13 @@ startup_settle() {  # startup_settle DEADLINE_MS: ready (0), at a dialog (5), go
 TURN_SEEN=0   # the turn this call claimed (prompt) or follows (wait): its lifecycle writes apply only while the worker is on it
 b_commit() {  # b_commit NEW PATCH [jq options...]: move the worker to NEW with PATCH, only while it is still on turn TURN_SEEN
   # A call overtaken by another (its turn resolved and a newer one claimed) writes nothing and is 64
-  # turn_moved. A reported turn never goes back to settled, and gone, closing and closed stay.
+  # turn_moved. A turn another call reported is final for it: its recorded result (0) is the answer.
+  # gone, closing and closed stay.
   local new=$1 patch=$2
   shift 2
   reg_apply --arg id "$ID" --arg new "$new" --argjson tn "$TURN_SEEN" "$@" \
-    '(.workers[] | select(.id == $id and .turn == $tn and (.state | IN("gone", "closing", "closed") | not)
-        and (.state != "reported" or $new != "settled"))) |= (. + ('"$patch"') + {state: $new})'
+    '(.workers[] | select(.id == $id and .turn == $tn and (.state | IN("reported", "gone", "closing", "closed") | not)))
+       |= (. + ('"$patch"') + {state: $new})'
   reload_worker
   [ "$(wf turn)" = "$TURN_SEEN" ] ||
     fail 64 turn_moved "turn $TURN_SEEN was resolved by another call and the worker is on turn $(wf turn): run status"
@@ -2092,7 +2108,8 @@ cmd_keys() {
 # their first look to the end of the send and its start check, never through a turn's long wait.
 claim_input() {
   exec 6>> "$OUT/$ID.claim.lock"
-  flock -n 6 || fail 64 turn_open "another prompt or mcp call is typing into worker $ID: wait for it, then run status"
+  # Up to 1 s, past a wait's brief shared hold; another prompt or mcp holds it for seconds.
+  flock -w 1 6 || fail 64 turn_open "another call holds worker $ID's input claim (a prompt or mcp sending): wait for it, then run status"
   # Read again under the claim: every check from here sees what the last claim left.
   reload_worker
   mode_b_worker
@@ -2477,9 +2494,17 @@ cmd_mcp() {
 }
 
 wait_b() {
+  # A prompt between its claim and its send receipt may still take its turn back: wait joins only
+  # under a short shared hold of the claim lock, on the turn as published then, and lets go before
+  # the turn's long wait.
+  exec 6>> "$OUT/$ID.claim.lock"
+  flock -s -n 6 || fail 64 delivering "a prompt or mcp call is still sending to worker $ID: run wait again once it returns"
+  reload_worker
+  mode_b_worker
   [ "$(wf turn)" -gt 0 ] || fail 64 not_prompted "wait follows a delivered prompt; before the first prompt use ready"
   [ "$(delivered)" != false ] ||
     fail 64 not_delivered "the last prompt was not delivered (a dialog, or an agent not ready for it): answer the dialog, run ready, then send the same prompt again"
+  exec 6>&-
   parse_timeout 7000000
   parse_grace
   settle_b "$(($(now_ms) + T))"

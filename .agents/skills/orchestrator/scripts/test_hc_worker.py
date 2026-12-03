@@ -2319,6 +2319,106 @@ class HcWorkerTest(unittest.TestCase):
         rc, again = self.prompt(run_dir, cond, 'C1-1', 'work')
         self.assertEqual((rc, again['error']['code']), (64, 'turn_open'), again)
 
+    def test_39_reported_turn_is_final_for_an_older_wait(self):
+        cond = self.start_fake_terminal('cond-p39')
+        run_dir = self.make_run('pfinal')
+        rc, data, fdir, _ = self.start_agent(run_dir, cond, 'R1-1')
+        self.assertEqual(rc, 0, data)
+        pane = self.worker(run_dir, 'R1-1')['pane_id']
+        rc, pn = self.prompt(run_dir, cond, 'R1-1', 'nothing')
+        self.assertEqual((rc, pn['state'], pn['started']), (8, 'unconfirmed', False), pn)
+        # An older wait looks before the late start and stops at its screen read, started false in hand.
+        env, park, parked = self.park_wrapper(run_dir, 'older', 'read')
+        older = self.spawn_script('wait', '--run', str(run_dir), '--id', 'R1-1', '--grace', '0',
+                                  conductor=cond, env_extra=env)
+        self.assertTrue(self.wait_file(parked))
+        # The turn starts late and reports, and a newer wait collects it.
+        self.hc('send', '--', pane, 'work')
+        rc, wb = self.run_script('wait', '--run', str(run_dir), '--id', 'R1-1', conductor=cond, timeout=60)
+        self.assertEqual((rc, wb['state'], wb['started'], wb['report_ready']), (0, 'reported', True, True), wb)
+        # The older wait then returns that result and writes nothing over it.
+        park.unlink()
+        rc, wa = self.finish_script(older)
+        self.assertEqual((rc, wa['state'], wa['turn'], wa['started'], wa['report_ready']),
+                         (0, 'reported', 1, True, True), wa)
+        self.assertEqual(self.worker(run_dir, 'R1-1')['state'], 'reported')
+        rc, p2 = self.prompt(run_dir, cond, 'R1-1', 'work')
+        self.assertEqual((rc, p2['turn']), (0, 2), p2)
+
+    def test_40_wait_refused_while_a_prompt_sends(self):
+        cond = self.start_fake_terminal('cond-p40')
+        run_dir = self.make_run('psending')
+        rc, data, fdir, _ = self.start_agent(run_dir, cond, 'D1-1')
+        self.assertEqual(rc, 0, data)
+        wait = lambda *x: self.run_script('wait', '--run', str(run_dir), '--id', 'D1-1', *x, conductor=cond, timeout=60)
+        # The first prompt has claimed turn 1 and its send hangs; hc will then say it typed nothing.
+        park, parked, refuse = run_dir / 'send.park', run_dir / 'send.parked', run_dir / 'send.refuse'
+        park.touch()
+        env = self.make_hc_wrapper(
+            run_dir, 'sendpark',
+            'if [ "${1:-}" = send ]; then\n'
+            f'  : > {shlex.quote(str(parked))}\n'
+            f'  while [ -e {shlex.quote(str(park))} ]; do sleep 0.1; done\n'
+            f'  if [ -e {shlex.quote(str(refuse))} ]; then\n'
+            '    printf \'%s\\n\' \'{"error":{"kind":"transient","message":"injected send error","hint":"nothing was typed"}}\' >&2\n'
+            '    exit 7\n'
+            '  fi\n'
+            'fi\n'
+            'exec "$REAL_HC" "$@"\n')
+        f = run_dir / 'D1-1.first.prompt'
+        f.write_text('work\n')
+        first = self.spawn_script('prompt', '--run', str(run_dir), '--id', 'D1-1', '--text-file', str(f),
+                                  conductor=cond, env_extra=env)
+        self.assertTrue(self.wait_file(parked))
+        before = self.worker(run_dir, 'D1-1')
+        self.assertEqual((before['turn'], before['delivered']), (1, True))
+        # A wait then is refused at once and follows nothing.
+        rc, w0 = wait('--timeout', '4000', '--grace', '0')
+        self.assertEqual((rc, w0['error']['code']), (64, 'delivering'), w0)
+        self.assertEqual(self.worker(run_dir, 'D1-1'), before)
+        refuse.touch()
+        park.unlink()
+        rc, p1 = self.finish_script(first)
+        self.assertEqual((rc, p1['delivered'], p1['turn']), (3, False, 0), p1)
+        rc, w1 = wait('--grace', '0')
+        self.assertEqual((rc, w1['error']['code']), (64, 'not_prompted'), w1)
+        # The next prompt takes turn 1 for itself.
+        rc, p2 = self.prompt(run_dir, cond, 'D1-1', 'work')
+        self.assertEqual((rc, p2['turn'], p2['report_turn']), (0, 1, 1), p2)
+        self.assertEqual(self.received_lines(fdir), ['work'])
+        # A prompt past its send and start check, in its turn's long wait, lets a wait join.
+        f.write_text('hold\n')
+        holder = self.spawn_script('prompt', '--run', str(run_dir), '--id', 'D1-1', '--text-file', str(f),
+                                   '--timeout', '15000', conductor=cond)
+        end = time.monotonic() + 30
+        while time.monotonic() < end and self.worker(run_dir, 'D1-1').get('started') is not True:
+            time.sleep(0.2)
+        time.sleep(1)
+        rc, w2 = wait('--timeout', '2000')
+        self.assertEqual((rc, w2['turn'], w2['delivered'], w2['state']), (3, 2, True, 'working'), w2)
+        rc, p3 = self.finish_script(holder)
+        self.assertEqual((rc, p3['turn'], p3['delivered']), (3, 2, True), p3)
+
+    def test_41_ready_overtaken_by_a_prompt_writes_nothing(self):
+        cond = self.start_fake_terminal('cond-p41')
+        run_dir = self.make_run('preadyrace')
+        rc, data, fdir, _ = self.start_agent(run_dir, cond, 'Y1-1')
+        self.assertEqual(rc, 0, data)
+        # A ready check begins on turn 0 and stops at its first look; it runs out of time meanwhile.
+        env, park, parked = self.park_wrapper(run_dir, 'ready', 'get')
+        ready = self.spawn_script('ready', '--run', str(run_dir), '--id', 'Y1-1', '--timeout', '3000',
+                                  conductor=cond, env_extra=env)
+        self.assertTrue(self.wait_file(parked))
+        rc, p1 = self.prompt(run_dir, cond, 'Y1-1', 'hold', '--timeout', '8000')
+        self.assertEqual((rc, p1['delivered'], p1['turn'], p1['state']), (3, True, 1, 'working'), p1)
+        park.unlink()
+        rc, r = self.finish_script(ready)
+        self.assertEqual((rc, r['error']['code']), (64, 'turn_open'), r)
+        w = self.worker(run_dir, 'Y1-1')
+        self.assertEqual((w['turn'], w['state'], w['delivered']), (1, 'working', True))
+        rc, again = self.prompt(run_dir, cond, 'Y1-1', 'work')
+        self.assertEqual((rc, again['error']['code']), (64, 'turn_open'), again)
+
 
 if __name__ == '__main__':
     unittest.main()
