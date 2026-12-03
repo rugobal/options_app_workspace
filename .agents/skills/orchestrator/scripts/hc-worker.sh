@@ -1631,7 +1631,8 @@ r_commit() {  # r_commit NEW: start's or ready's state write, only while no prom
   reload_worker
   [ "$(wf turn)" = "$READY_TURN" ] && [ "$(delivered)" != true ] ||
     fail 64 turn_open "a prompt delivered turn $(wf turn) while this check ran: follow it with wait"
-  [ "$(wf state)" = "$1" ] || { AGENT_STATUS=gone; emit_b 4; }   # gone, closing or closed
+  # Only a lost worker is 4: another start or ready may have written its own state since.
+  [[ ! $(wf state) =~ ^(gone|closing|closed)$ ]] || { AGENT_STATUS=gone; emit_b 4; }
 }
 blocked_b() {  # blocked_b [SCREEN]: start or ready at a dialog; the result's screen is SCREEN or a fresh read
   r_commit blocked; AGENT_STATUS=blocked; emit_b 5 "${1:-$(screen_tail)}"

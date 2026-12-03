@@ -2419,6 +2419,44 @@ class HcWorkerTest(unittest.TestCase):
         rc, again = self.prompt(run_dir, cond, 'Y1-1', 'work')
         self.assertEqual((rc, again['error']['code']), (64, 'turn_open'), again)
 
+    def test_42_concurrent_readiness_results_stay_readiness(self):
+        cond = self.start_fake_terminal('cond-p42')
+        run_dir = self.make_run('preadypair')
+        rc, data, fdir, _ = self.start_agent(run_dir, cond, 'Q1-1')
+        self.assertEqual(rc, 0, data)
+        # Ready A runs out of time at its first look, writes starting, and stops right after that write,
+        # at its next registry read. Ready B then writes ready.
+        catpark, catparked = run_dir / 'cat.park', run_dir / 'cat.parked'
+        env, hpark, hparked = self.park_wrapper(run_dir, 'slowready', 'get')
+        bin_dir = Path(env['PATH'].split(':')[0])
+        catpark.touch()
+        (bin_dir / 'cat').write_text(
+            '#!/usr/bin/env bash\n'
+            f'if [[ ${{1:-}} == */workers.json ]] && [ -e {shlex.quote(str(catpark))} ] &&\n'
+            '  grep -q -E \'"state": *"starting"\' "$1"; then\n'
+            f'  : > {shlex.quote(str(catparked))}\n'
+            f'  while [ -e {shlex.quote(str(catpark))} ]; do sleep 0.1; done\n'
+            'fi\n'
+            f'exec {shlex.quote(shutil.which("cat"))} "$@"\n')
+        (bin_dir / 'cat').chmod(0o755)
+        slow = self.spawn_script('ready', '--run', str(run_dir), '--id', 'Q1-1', '--timeout', '100',
+                                 conductor=cond, env_extra=env)
+        self.assertTrue(self.wait_file(hparked))
+        time.sleep(0.3)
+        hpark.unlink()
+        self.assertTrue(self.wait_file(catparked))
+        self.assertEqual(self.worker(run_dir, 'Q1-1')['state'], 'starting')
+        rc, rb = self.run_script('ready', '--run', str(run_dir), '--id', 'Q1-1', conductor=cond)
+        self.assertEqual((rc, rb['state']), (0, 'ready'), rb)
+        # A keeps its own readiness result (3, out of time): the worker is not gone.
+        catpark.unlink()
+        rc, ra = self.finish_script(slow)
+        self.assertEqual(rc, 3, ra)
+        self.assertNotEqual(ra.get('agent_status'), 'gone', ra)
+        self.assertEqual(self.worker(run_dir, 'Q1-1')['state'], 'ready')
+        rc, p1 = self.prompt(run_dir, cond, 'Q1-1', 'work')
+        self.assertEqual((rc, p1['turn']), (0, 1), p1)
+
 
 if __name__ == '__main__':
     unittest.main()
