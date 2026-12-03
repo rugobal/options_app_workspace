@@ -57,7 +57,7 @@ draw_mcp_list() {
   printf '    • Tools: (none)\n'
   printf '    • Resources: (none)\n'
   printf '    • Resource templates: (none)\n\n'
-  printf '›\n'
+  printf '›\n\n  ? for shortcuts\n'
   [ -z "${FAKE_MCP_NOTE:-}" ] || echo "[hc] only its screen: fake note"
 }
 if [ -n "${FAKE_MCP:-}" ]; then
@@ -65,6 +65,10 @@ if [ -n "${FAKE_MCP:-}" ]; then
 else
   echo "fake agent up"
 fi
+# A fake codex (not an MCP one) draws Codex's empty composer with its passive hint when it waits for input.
+codex=""
+[ "$(basename "$0")" != codex ] || [ -n "${FAKE_MCP:-}" ] || codex=1
+composer() { [ -z "$codex" ] || printf '\n›\n\n  ? for shortcuts\n'; }
 anim_pid=""
 stop_anim() {
   if [ -n "$anim_pid" ]; then
@@ -92,10 +96,11 @@ case ${FAKE_START:-idle} in
     if [ -n "${FAKE_MCP:-}" ]; then
       printf '\033[H\033[2J'
       draw_mcp_header
-      printf '\n›\n'
+      printf '\n›\n\n  ? for shortcuts\n'
       [ -z "${FAKE_MCP_NOTE:-}" ] || echo "[hc] only its screen: fake note"
     fi
     st idle
+    composer
     if [ -n "${FAKE_MCP_ANIM:-}" ]; then
       (
         frames=('⠁ ⠂' '⠄ ⠈' '⠐ ⠠' '⡀ ⢀' '⠋ ⠙' '⠹ ⠸' '⠼ ⠴' '⠦ ⠧')
@@ -126,6 +131,12 @@ case ${FAKE_START:-idle} in
     printf '› 1. Which key confirms?\n\n• Press Enter.\n\n›\n\n  ? for shortcuts\n'; st idle ;;
   silent) ;;
   codex_dialog) printf '  Trust this folder?\n\n› 1. Trust and continue\n  2. Open restricted\n\n  Press enter to continue\n' ;;
+  codex_viewer)   # Codex 0.173.0's document viewer over the composer, while Codex reports idle
+    printf '  report.md   brief.md\n\n  # Report\n\n  Done.\n\n›\n\n  ↑/↓ read · f3 find · Tab link · ^x [ select …\n'; st idle ;;
+  codex_viewer_hint)   # the viewer footer beside a passive hint (synthetic): the viewer still wins
+    printf '  report.md\n\n  Done.\n\n›\n\n  ? for shortcuts   ↑/↓ read · f3 find · Tab link · Esc close\n'; st idle ;;
+  codex_draft)    # a person's unsent draft in Codex's composer: no passive hint, while Codex reports idle
+    printf '\n› half-typed note\n\n  100%% context left\n'; st idle ;;
 esac
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$dir/received"
@@ -144,6 +155,8 @@ while IFS= read -r line; do
         st idle
       fi ;;
     work) st working; sleep 0.5; echo "report" > "$FAKE_REPORT"; st done ;;
+    fast) st working; echo "report" > "$FAKE_REPORT"; st done ;;
+    late) sleep 12; st working; sleep 0.5; echo "report" > "$FAKE_REPORT"; st done ;;
     noreport) st working; sleep 0.5; st done ;;
     dirreport) st working; rm -rf "$FAKE_REPORT"; mkdir -p "$FAKE_REPORT"; echo x > "$FAKE_REPORT/scratch"; sleep 0.3; st done ;;
     quit) exit 0 ;;
@@ -153,6 +166,7 @@ while IFS= read -r line; do
     block) st working; sleep 0.3; echo "Run this command? y/n"; midturn=1; st blocked permission ;;
     spawn) setsid sleep 300 < /dev/null > /dev/null 2>&1 & echo $! > "$dir/child" ;;
   esac
+  case ${FAKE_START:-idle} in codex_viewer|codex_viewer_hint|codex_draft) ;; *) composer ;; esac
 done
 '''
 
@@ -2046,6 +2060,129 @@ class HcWorkerTest(unittest.TestCase):
         self.assertIs(reg2_after['space_named'], False)
         self.assertEqual(reg2_after['conductor'], cond2)
         self.assertIs(reg2_after['pinned'], True)
+
+    def test_34_prompt_start_viewer_draft_unconfirmed_and_fast_turn(self):
+        cond = self.start_fake_terminal('cond-p34')
+        run_dir = self.make_run('pstart')
+        # Codex's document viewer over its composer while Codex reports idle: not ready, and nothing is typed.
+        rc, v, vdir, _ = self.start_agent(run_dir, cond, 'P1-1', kind='codex', fake_start='codex_viewer',
+                                          extra=('--timeout', '6000'))
+        self.assertEqual(rc, 3, v)
+        self.assertEqual((v['state'], v['agent_status'], v['not_ready']), ('starting', 'idle', 'viewer'))
+        self.assertIn('f3 find', v['screen'])
+        rc, pv = self.prompt(run_dir, cond, 'P1-1', 'work')
+        self.assertEqual(rc, 3, pv)
+        self.assertEqual((pv['delivered'], pv['turn'], pv['not_ready']), (False, 0, 'viewer'))
+        rc, mv = self.run_script('mcp', '--run', str(run_dir), '--id', 'P1-1', conductor=cond)
+        self.assertEqual((rc, mv['not_ready']), (3, 'viewer'), mv)
+        self.assertEqual(self.received_lines(vdir), [])
+        # The viewer's footer beside a passive hint is still the viewer.
+        rc, vh, vhdir, _ = self.start_agent(run_dir, cond, 'P1-4', kind='codex', fake_start='codex_viewer_hint',
+                                            extra=('--timeout', '6000'))
+        self.assertEqual((rc, vh['not_ready']), (3, 'viewer'), vh)
+        rc, pvh = self.prompt(run_dir, cond, 'P1-4', 'work')
+        self.assertEqual((rc, pvh['delivered'], pvh['not_ready']), (3, False, 'viewer'), pvh)
+        self.assertEqual(self.received_lines(vhdir), [])
+
+        # A person's unsent draft in Codex's composer, Codex reporting idle: not ready, and the draft stays.
+        rc, d, ddir, _ = self.start_agent(run_dir, cond, 'P1-3', kind='codex', fake_start='codex_draft',
+                                          extra=('--timeout', '6000'))
+        self.assertEqual(rc, 3, d)
+        self.assertEqual((d['state'], d['agent_status'], d['not_ready']), ('starting', 'idle', 'no_empty_composer'))
+        self.assertIn('half-typed note', d['screen'])
+        rc, pd = self.prompt(run_dir, cond, 'P1-3', 'work')
+        self.assertEqual(rc, 3, pd)
+        self.assertEqual((pd['delivered'], pd['started'], pd['turn'], pd['not_ready']),
+                         (False, False, 0, 'no_empty_composer'))
+        self.assertEqual(self.received_lines(ddir), [])
+
+        # A send hc accepts that starts no turn: 8 at once (not after the 600 s grace), and the turn stays open.
+        rc, data, fdir, _ = self.start_agent(run_dir, cond, 'P1-2')
+        self.assertEqual(rc, 0, data)
+        t0 = time.monotonic()
+        rc, pu = self.prompt(run_dir, cond, 'P1-2', 'nothing', '--grace', '600000')
+        self.assertEqual(rc, 8, pu)
+        self.assertLess(time.monotonic() - t0, 20)
+        self.assertEqual((pu['state'], pu['delivered'], pu['started'], pu['report_ready'], pu['turn']),
+                         ('unconfirmed', True, False, False, 1))
+        self.assertIn('nothing', pu['screen'])
+        rc, again = self.prompt(run_dir, cond, 'P1-2', 'work')
+        self.assertEqual((rc, again['error']['code'], again['delivered']), (64, 'turn_open', False), again)
+        # ready does not reopen it either: the turn was delivered, so wait is the way on.
+        rc, rd = self.run_script('ready', '--run', str(run_dir), '--id', 'P1-2', conductor=cond)
+        self.assertEqual(rc, 64, rd)
+        self.assertEqual(self.worker(run_dir, 'P1-2')['state'], 'unconfirmed')
+        self.assertEqual(self.received_lines(fdir), ['nothing'])
+        # wait --grace 0 settles it at once (6), and then a prompt goes again.
+        rc, ws = self.run_script('wait', '--run', str(run_dir), '--id', 'P1-2', '--grace', '0', conductor=cond)
+        self.assertEqual((rc, ws['state']), (6, 'settled'), ws)
+        rc, p2 = self.prompt(run_dir, cond, 'P1-2', 'work')
+        self.assertEqual(rc, 0, p2)
+        self.assertEqual((p2['turn'], p2['report_turn'], p2['started']), (2, 2, True))
+
+        # A turn that starts and ends before anything samples working still counts: hc's turn count moved.
+        rc, p3 = self.prompt(run_dir, cond, 'P1-2', 'fast')
+        self.assertEqual(rc, 0, p3)
+        self.assertEqual((p3['state'], p3['turn'], p3['report_turn'], p3['started']), ('reported', 3, 3, True))
+
+        # An agent that pauses past the start check, then starts its turn: 8, and wait collects the late turn.
+        rc, pl = self.prompt(run_dir, cond, 'P1-2', 'late')
+        self.assertEqual((rc, pl['state'], pl['started']), (8, 'unconfirmed', False), pl)
+        rc, wl = self.run_script('wait', '--run', str(run_dir), '--id', 'P1-2', conductor=cond, timeout=60)
+        self.assertEqual(rc, 0, wl)
+        self.assertEqual((wl['state'], wl['turn'], wl['report_turn'], wl['started']), ('reported', 4, 4, True))
+
+    def test_35_resumed_codex_session_prompts(self):
+        cond = self.start_fake_terminal('cond-p35')
+        run_dir = self.make_run('presume')
+        sid = '0a1b2c3d-5555-6666-7777-444455556666'
+        rc, a, adir, _ = self.start_agent(run_dir, cond, 'R1-1', kind='codex',
+                                          extra=('--env', 'FAKE_SESSION=codex', '--env', f'FAKE_SID={sid}'))
+        self.assertEqual(rc, 0, a)
+        rc, p = self.prompt(run_dir, cond, 'R1-1', 'work')
+        self.assertEqual(rc, 0, p)
+        self.assertEqual((p['session_id'], p['started']), (sid, True))
+        rc, closed = self.run_script('close', '--run', str(run_dir), '--id', 'R1-1', conductor=cond, timeout=60)
+        self.assertEqual(rc, 0, closed)
+        # The same session resumed by a new worker, on its old rollout file: start evidence is hc's, not the rollout's.
+        rc, b, _, _ = self.start_agent(run_dir, cond, 'R1-2', kind='codex',
+                                       extra=('--env', 'FAKE_SESSION=codex', '--env', f'FAKE_SID={sid}',
+                                              '--env', f'FAKE_DIR={adir}'))
+        self.assertEqual(rc, 0, b)
+        rc, p2 = self.prompt(run_dir, cond, 'R1-2', 'work')
+        self.assertEqual(rc, 0, p2)
+        self.assertEqual((p2['session_id'], p2['turn'], p2['report_turn'], p2['started']), (sid, 1, 1, True))
+
+    def test_36_send_error_is_unconfirmed_unless_hc_typed_nothing(self):
+        cond = self.start_fake_terminal('cond-p36')
+        run_dir = self.make_run('psenderr')
+        rc, data, fdir, _ = self.start_agent(run_dir, cond, 'E1-1')
+        self.assertEqual(rc, 0, data)
+        def wrapped(name, hint):
+            env = self.make_hc_wrapper(
+                run_dir, name,
+                'if [ "${1:-}" = send ]; then\n'
+                f'  printf \'%s\\n\' \'{{"error":{{"kind":"transient","message":"injected send error"{hint}}}}}\' >&2\n'
+                '  exit 7\n'
+                'fi\n'
+                'exec "$REAL_HC" "$@"\n')
+            f = run_dir / 'E1-1.prompt'
+            f.write_text('work\n')
+            return self.run_script('prompt', '--run', str(run_dir), '--id', 'E1-1', '--text-file', str(f),
+                                   conductor=cond, timeout=60, env_extra=env)
+        # hc says it typed nothing: nothing was sent (3), no turn opened.
+        rc, p0 = wrapped('sendnone', ',"hint":"nothing was typed"')
+        self.assertEqual(rc, 3, p0)
+        self.assertEqual((p0['delivered'], p0['turn'], p0['state']), (False, 0, 'ready'))
+        # Any other send failure may have typed it: 8 with hc's error, and the turn stays open.
+        rc, p1 = wrapped('sendfail', '')
+        self.assertEqual(rc, 8, p1)
+        self.assertEqual((p1['state'], p1['delivered'], p1['started'], p1['turn'], p1['error']['code']),
+                         ('unconfirmed', True, False, 1, 'hc_error'))
+        self.assertEqual(p1['error']['detail']['exit_code'], 7)
+        rc, again = self.prompt(run_dir, cond, 'E1-1', 'work')
+        self.assertEqual((rc, again['error']['code']), (64, 'turn_open'), again)
+        self.assertEqual(self.received_lines(fdir), [])
 
 
 if __name__ == '__main__':

@@ -76,12 +76,20 @@
 #   continue · esc back") and no composer row ("›") after it is a dialog (5), once a second read
 #   1 s later still shows it. Codex also works for a moment right after it starts and draws a
 #   welcome animation, so it is ready only once its status has stood for 3 s and two raw screen
-#   reads 500 ms apart match (with `[hc] ` note rows dropped).
+#   reads 500 ms apart match (with `[hc] ` note rows dropped). And Codex takes typed input only in
+#   its empty composer with focus and no popup: the last "›" row in the bottom eight rows (not a
+#   "› 1." option) with a passive hint, " for shortcuts" or " for agents", after it in the bottom two
+#   rows (Codex draws those hints only then). The document viewer (footer "↑/↓ read · f3 find · Tab
+#   link · …" in the bottom four rows, drawn while Codex reports idle) is not ready whatever else is
+#   on screen; nor are a draft, the history search, a menu or a pane too narrow for the hints: 3 with
+#   not_ready "viewer" or "no_empty_composer".
 # prompt sends --text-file (at most 100000 bytes) to a ready agent and waits for the turn. To an
 #   idle agent it sends with "hc send --if idle" (hc checks and types in one call). To a done agent
 #   (every agent after its first turn) it looks with hc get, then sends plainly. Nothing is sent to
 #   an agent that is blocked (5), or working, in error or silent (3); for Codex a dialog on screen
-#   is 5. hc's own refusals count the same: blocked (exit 9) is 5, a status mismatch (exit 10) is 3.
+#   is 5, and a screen without its empty composer is 3 with not_ready (the start rule; nothing is
+#   typed and nothing is closed, so a draft or a viewer stays as it is). hc's own refusals count
+#   the same: blocked (exit 9) is 5, a status mismatch (exit 10) is 3.
 #   All of these say delivered false and report_ready false, as does a prompt to an agent that is
 #   gone (4) and every prompt error before the send (a usage error, a closed worker). A refused prompt opens no turn, and wait refuses until one is delivered (ready, then
 #   the same prompt again).
@@ -90,6 +98,16 @@
 #   turn_open with delivered false, sends nothing, and leaves the turn, its hc counter and its
 #   report snapshot alone: wait is the way on. hc holds a send while a person is mid-draft, for up to about 90 s inside --timeout, and
 #   then types it after the draft: the hold delays the prompt, it does not protect it.
+#   Start check. hc send succeeding says only that the text went in. The turn started (started
+#   true) when hc's own start check saw the agent working, or when within 3 s after it the agent
+#   works or is blocked, or hc's turn count passes its value at the send (a turn that started and
+#   ended between two looks); a report file alone is no start. Otherwise the prompt ends at once
+#   with 8: state unconfirmed, delivered true, started false, report_ready false, and the screen;
+#   the text may sit in a draft or a viewer. An hc send that fails other than as below is 8 too,
+#   with hc's error, unless hc says it typed nothing (then 3, delivered false). An unconfirmed turn
+#   is open: prompt is 64 turn_open and ready 64, so no second prompt overlaps it. wait follows it:
+#   a late start makes it working (started true) and collects it; with no start the grace ends it
+#   (6). started is null before a prompt's send and on records from before the start check.
 #   The turn: hc counts a turn each time the agent's status leaves working. The turn is done (0)
 #   when the count has passed its value at the send, the agent is not working, and the --report
 #   file, a non-empty regular file (a symlink to one counts), was written since the send. Blocked mid-turn is 5 with delivered true: answer with keys, then
@@ -142,6 +160,7 @@
 #   state never changes.
 #   Refuses before sending, typing nothing: 64 turn_open while a delivered turn is open; 64
 #   agent_working while the agent works; 5 at a dialog (status blocked, or the Codex dialog rule);
+#   3 with not_ready when the screen is not Codex's empty composer (the start rule);
 #   3 on error, no status yet, hc send exit 5 (unavailable, "has not settled", "nothing was typed")
 #   with no time left to retry, or too little time left to settle, run hc send's start check (~4 s)
 #   and read (needs --timeout 5000 or more to send); 4 gone.
@@ -158,8 +177,8 @@
 #   reason, sent, screen cut to 40 rows and redacted) when no such list sits above a composer in
 #   time (default 15000 ms); reasons: list_on_screen, no_heading, more_than_one_list,
 #   no_composer_below, no_echo, not_new, unexpected_row, list_not_last, no_servers, list_cut,
-#   tools_unreadable, no_codex_tui, duplicate_server, secret_in_list, time_up (composer_not_empty
-#   from herdr-worker.sh cannot happen on hc because passive composer footer hints are not read). A
+#   tools_unreadable, no_codex_tui, duplicate_server, secret_in_list, time_up (a screen without the
+#   empty composer is refused before the send, 3 with not_ready, so composer_not_empty is not used). A
 #   dialog after the list is 5; a turn opened by it (working, or hc's turn counter advancing) is 1
 #   mcp_turn_opened; 4 gone, registry unchanged.
 #
@@ -174,7 +193,8 @@
 #
 # Lifecycle (the registry's state). Mode A: starting, running, then finished (exit record, no stop
 # signal), stopped (exit record after a killed terminal, Ctrl+C or TERM) or lost (the supervisor died
-# without a record). Mode B: starting, ready, working, reported (this turn's report is in), settled
+# without a record). Mode B: starting, ready, working, unconfirmed (a prompt typed, no turn seen:
+# exit 8), reported (this turn's report is in), settled
 # (the turn ended without it), blocked (a dialog), gone. Then closing, then closed. closed is final;
 # closing, finished, stopped, lost and gone change only to closing or closed.
 #
@@ -216,8 +236,11 @@
 #   card (a send there still arrives).
 # - Mode B: a Codex dialog is known by its screen alone, and only the shape named above; one drawn
 #   another way reads as not ready (3), or as ready if Codex reports idle behind it.
-# - Mode B: an agent that never reports working after a prompt (the text landed in a draft, say)
-#   reads as a turn that ended without its report: 6 after the grace.
+# - Mode B: an agent that takes longer than hc's start check and 3 s more to show its turn reads as
+#   unconfirmed (8); wait then collects it like any turn.
+# - Mode B: the Codex composer and viewer rules read the screen. They match Codex's empty composer as hc
+#   and Herdr captured it, and the viewer footer seen live and in the rust-v0.173.0 source; a Codex
+#   that draws them another way reads as not ready (3), never as ready.
 # - Mode B: a footer that matches BG_TASK_RE while nothing runs holds a report-less turn open until
 #   --timeout (3), never to a wrong 0. Only Antigravity's wording has been seen; an agent that words
 #   its background tasks another way gets the plain grace.
@@ -245,6 +268,8 @@
 #   5  mode B agent at a dialog: the JSON holds the bottom of the screen.
 #   6  mode B agent ended its turn without writing this turn's report, and the grace has passed.
 #   7  mode A worker lost: its supervisor died without an exit record; the exit code is unknown.
+#   8  prompt typed, but no turn seen after the start check: state unconfirmed, delivered true,
+#      started false. The turn is open: wait for it, never prompt again until it ends.
 #   64 usage error, unknown or duplicate id, closed worker, a wait after an undelivered prompt, a
 #      prompt or mcp while a delivered turn is still open (turn_open), mcp while the agent works
 #      (agent_working), an --env item hc owns (env_reserved), foreign registry, or other_session.
@@ -1564,14 +1589,16 @@ sec_args() {  # SEC_ARGS: jq options giving $sec, the current worker's secrets f
 }
 RED_JQ='def red: if ($sec | length) != 1 or ($sec[0] | type != "array" or (all(.[]; type == "string") | not)) then "<withheld: redaction data missing>"
   else reduce ($sec[0] | map(select(length > 0)) | unique | sort_by(-length))[] as $v (.; split($v) | join("<redacted>")) end;'
+B_REASON=""   # why a Codex screen is not ready for input (viewer, no_empty_composer); shown as not_ready
 b_json() {  # b_json [SCREEN] [false]: a mode B worker's state as a result; false: this prompt never reached the send
   sec_args
-  jq -c --arg st "${AGENT_STATUS:-unknown}" --arg sc "${1:-}" --arg d "${2:-}" "${SEC_ARGS[@]}" \
+  jq -c --arg st "${AGENT_STATUS:-unknown}" --arg sc "${1:-}" --arg d "${2:-}" --arg nr "$B_REASON" "${SEC_ARGS[@]}" \
     "$RED_JQ"'
     {id, agent_name, agent_status: $st, state, turn, delivered: (if $d == "false" then false else .delivered end),
-      report_turn, report,
+      started: (if $d == "false" then false else .started end), report_turn, report,
       report_ready: ($d != "false" and .turn > 0 and .report_turn == .turn and .delivered != false), session_id}
      + (if .session_ambiguous then {session_ambiguous: true} else {} end)
+     + (if $nr == "" then {} else {not_ready: $nr} end)
      + (if $sc == "" then {} else {screen: ($sc | red)} end)' <<< "$W"
 }
 emit_b() { emit "$1" "$(b_json "${2:-}" "${3:-}")"; }   # emit_b EXIT [SCREEN] [false]
@@ -1600,6 +1627,46 @@ codex_dialog() {  # codex_dialog TEXT: Codex's screen ends in a dialog
     if [[ ${rows[i],,} =~ (^|[^a-z])enter([^a-z]|$) ]]; then hint=1; fi
   done
   [ "$hint" = 1 ]
+}
+
+# Codex takes typed input only in its empty composer, with focus and no popup. Its footer's passive
+# hints, " for shortcuts" and " for agents", are Codex's own sign of exactly that: it draws them only
+# then (codex-rs/tui/src/bottom_pane/chat_composer/passive_hints.rs; herdr-worker.sh's codex_screen
+# reads the same rule). A draft, the history search, a slash or file menu, a dialog, the document
+# viewer and a pane too narrow for the hints all lack them, so nothing is typed there.
+codex_composer() {  # codex_composer TEXT: the bottom of a Codex screen is its empty composer with focus and no popup
+  local -a rows
+  local n i comp=-1 last2
+  mapfile -t rows < <(sed -e 's/[[:space:]]*$//' -e '/^$/d' <<< "$1")
+  n=${#rows[@]}
+  [ "$n" -gt 0 ] || return 1
+  last2=$((n > 2 ? n - 2 : 0))
+  # The composer is the last row that starts with "›", within the last eight rows (not a "› 1." option).
+  for ((i = n - 1; i >= 0 && i >= n - 8; i--)); do
+    if [[ ${rows[i]} == '›'* ]]; then comp=$i; break; fi
+  done
+  [ "$comp" -ge 0 ] || return 1
+  ! [[ ${rows[comp]} =~ ^›\ *[0-9]+\.\  ]] || return 1
+  # A passive hint follows it, in the last two rows.
+  for ((i = (comp + 1 > last2 ? comp + 1 : last2); i < n; i++)); do
+    if [[ ${rows[i]} == *' for shortcuts'* || ${rows[i]} == *' for agents'* ]]; then return 0; fi
+  done
+  return 1
+}
+# Codex 0.173.0's document viewer (codex-rs/tui/src/app/sidebar_document_tests.rs) draws its own
+# footer in place of the composer's hints: "↑/↓ read · f3 find · Tab link · … Esc close". Seen with
+# Codex reporting idle and its composer drawn but not focused, so a prompt typed there starts no turn.
+codex_viewer() {  # codex_viewer TEXT: the bottom rows show the document viewer's footer
+  local rows
+  rows=$(sed -e 's/[[:space:]]*$//' -e '/^$/d' <<< "$1" | tail -n 4)
+  grep -q -F -- 'f3 find' <<< "$rows" && grep -q -E -- '↑/↓ read|Tab link|Esc close' <<< "$rows"
+}
+codex_input_ready() {  # codex_input_ready TEXT: 0 at Codex's empty composer; else 1 with B_REASON viewer or no_empty_composer
+  # The viewer goes first: its footer beside a hint still means the composer has no focus.
+  if codex_viewer "$1"; then B_REASON=viewer; return 1; fi
+  codex_composer "$1" && return 0
+  B_REASON=no_empty_composer
+  return 1
 }
 
 # A background task the agent still runs shows in the bottom rows of its screen: Antigravity's footer
@@ -1715,6 +1782,20 @@ wait_working() {  # wait_working DEADLINE_MS: hc wait while the agent works, at 
   [ "$(($(now_ms) - t0))" -ge 250 ] || nap 250 "$1"
 }
 
+START_MS=3000   # after hc send's own start check (~5 s), how long a prompt still looks for its turn to start
+start_seen() {  # start_seen HC_TURN DEADLINE_MS: 0 once the agent shows a turn after the send, 1 if not within START_MS
+  # A turn shows as working or blocked now, or as hc's turn count past its value at the send (a turn
+  # that started and ended between two looks). A report alone is no start. A gone agent is 4.
+  local until=$(($(now_ms) + START_MS))
+  [ "$until" -le "$2" ] || until=$2
+  while :; do
+    term_b || gone_b
+    if [[ $AGENT_STATUS =~ ^(working|blocked)$ ]] || [ "$B_TURN" -gt "$1" ]; then return 0; fi
+    [ "$(now_ms)" -lt "$until" ] || return 1
+    nap 250 "$until"
+  done
+}
+
 not_ready_b() {  # not_ready_b [SCREEN]: start or ready ends with 3 (not ready in time, or no room left to confirm it)
   [ "$(wf turn)" != 0 ] || transition starting '{}'
   emit_b 3 "${1:-$(screen_tail)}"
@@ -1724,7 +1805,7 @@ startup_settle() {  # startup_settle DEADLINE_MS: ready (0), at a dialog (5), go
   local dialog=0 was_dialog have_still=0 was_still still_prev="" raw="" norm="" text="" read_ok g need left
   while :; do
     # Every pass starts unconfirmed: only a Codex dialog or still screen read on the pass right after one confirms it.
-    was_dialog=$dialog dialog=0 was_still=$have_still have_still=0 text="" read_ok=0
+    was_dialog=$dialog dialog=0 was_still=$have_still have_still=0 text="" read_ok=0 B_REASON=""
     term_b || gone_b
     [ -n "$(wf session_id)" ] || session_fill
     if [ "$(wf harness)" = codex ] && [[ $AGENT_STATUS =~ ^(unknown|idle|done)$ ]]; then
@@ -1761,6 +1842,12 @@ startup_settle() {  # startup_settle DEADLINE_MS: ready (0), at a dialog (5), go
           continue
         fi
         if [ "$read_ok" = 1 ]; then
+          # Only Codex's empty composer, with focus and no popup, is ready for a prompt.
+          if ! codex_input_ready "$norm"; then
+            [ "$(($1 - $(now_ms)))" -ge "$((500 + READ_MS))" ] || not_ready_b "$text"
+            nap 500 "$1"
+            continue
+          fi
           if [ "$was_still" = 1 ] && [ "$norm" = "$still_prev" ]; then
             in_time "$1" || not_ready_b "$text"
             transition ready '{}'
@@ -1794,6 +1881,11 @@ settle_b() {  # settle_b DEADLINE_MS: after a delivered prompt, until the turn e
   while :; do
     term_b || gone_b
     [ -n "$(wf session_id)" ] || session_fill
+    # An unconfirmed prompt (typed, no turn seen) is started once the agent shows its turn.
+    if [ "$(wf state)" = unconfirmed ] &&
+      { [[ $AGENT_STATUS =~ ^(working|blocked)$ ]] || [ "$B_TURN" -gt "$base" ]; }; then
+      transition working '{started: true}'
+    fi
     case $AGENT_STATUS in
       blocked)
         g=0; unblock_grace "$1" || g=$?
@@ -1966,7 +2058,7 @@ cmd_prompt() {
   setup_run
   parse_timeout 7000000
   parse_grace
-  local deadline=$(($(now_ms) + T)) text="" cond=() ht
+  local deadline=$(($(now_ms) + T)) text="" cond=() ht hs
   load_worker
   mode_b_worker
   [ -f "$TEXT_FILE" ] || fail 64 usage "--text-file not found: $TEXT_FILE"
@@ -1978,18 +2070,21 @@ cmd_prompt() {
   # gone), also after a prompt or wait that timed out or stopped at a dialog. A second prompt then
   # would take over its report snapshot, so it is refused and sends nothing; the turn, its hc
   # counter and its snapshot stay as they are.
-  if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked)$ ]]; then
+  if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked|unconfirmed)$ ]]; then
     emit 64 "$(b_json "" false | jq -c --arg m "turn $(wf turn) is still open: wait for it (at a dialog: answer it, then wait)" \
       '{error: {code: "turn_open", message: $m}} + .')"
   fi
   # A prompt that is refused opens no turn: the record goes back to before it, with delivered
   # false, so no wait can take an earlier turn's report for this prompt's.
   BEFORE_STATE=$(wf state)
-  BEFORE=$(jq -c '{turn, hc_turn, report_snapshot, prompted_at, prompted_ms, delivered: false}' <<< "$W")
+  BEFORE=$(jq -c '{turn, hc_turn, report_snapshot, prompted_at, prompted_ms, started, delivered: false}' <<< "$W")
   if [ "$(wf harness)" = codex ] && [[ $AGENT_STATUS =~ ^(unknown|idle|done)$ ]]; then
     # A Codex dialog can report no status, or idle: the screen says so. Nothing is sent.
     text=$(screen_tail)
     if codex_dialog "$text"; then AGENT_STATUS=blocked; refuse_b 5 blocked "$text"; fi
+    # Only Codex's empty composer takes a prompt: a draft, a menu or the document viewer (Codex
+    # reports idle under it) would swallow the text. Nothing is typed, and nothing is closed for it.
+    if [[ $AGENT_STATUS =~ ^(idle|done)$ ]] && ! codex_input_ready "$text"; then refuse_b 3 "" "$text"; fi
   fi
   case $AGENT_STATUS in
     blocked) refuse_b 5 blocked "$(screen_tail)" ;;
@@ -2000,21 +2095,38 @@ cmd_prompt() {
   # Delivery needs time left: with less than 200 ms nothing is sent (3, delivered false).
   [ "$((deadline - $(now_ms)))" -ge 200 ] || refuse_b 3
   # The turn starts before the prompt goes out, so a report written by this turn always counts.
-  transition working '{turn: (.turn + 1), hc_turn: $ht, delivered: true, report_snapshot: $s, prompted_at: $t, prompted_ms: $ms}' \
+  transition working '{turn: (.turn + 1), hc_turn: $ht, delivered: true, started: null, report_snapshot: $s, prompted_at: $t, prompted_ms: $ms}' \
     --argjson ht "$B_TURN" --arg s "$(report_sig)" --arg t "$(now)" --argjson ms "$(now_ms)"
   # hc holds a send while a person is mid-draft (up to about 90 s), then types it after the draft.
   # The call is never cut short: a send stopped half-way may still arrive.
   PROMPT_SENT=1
   if hcall send --json "${cond[@]}" -- "$B_ADDR" "$(< "$TEXT_FILE")"; then
+    # hc's answer is transport: the text went in. hc's own start check (started: the agent went
+    # working within a few seconds) or the turn seen here says the agent took it.
     ht=$(jq -r '.turn // empty' <<< "$HOUT" 2> /dev/null || true)
+    hs=$(jq -r 'if .started == true then "yes" else "no" end' <<< "$HOUT" 2> /dev/null || echo no)
     [[ $ht =~ ^[0-9]+$ ]] || ht=$B_TURN
     update_worker '{hc_turn: $ht, prompted_ms: $ms}' --argjson ht "$ht" --argjson ms "$(now_ms)"
+    if [ "$hs" = yes ] || start_seen "$ht" "$deadline"; then
+      update_worker '{started: true}'
+    else
+      # Typed, but no turn: the text may sit in a draft or a viewer. The turn stays open, so no second
+      # prompt overlaps it; wait still collects a late start.
+      transition unconfirmed '{started: false}'
+      emit_b 8 "$(screen_tail)"
+    fi
   else
     case $(herr_kind):$HSTATUS in
       blocked:*|*:9) AGENT_STATUS=blocked; refuse_b 5 blocked "$(screen_tail)" ;;
       status_mismatch:*|*:10) term_b || true; refuse_b 3 "" "$(screen_tail)" ;;
       not_found:*|finished:*|*:3|*:11) transition gone '$b' --argjson b "$BEFORE"; AGENT_STATUS=gone; emit_b 4 "" false ;;
-      *) hc_fail send ;;   # it may still have been typed: the turn stays open, and wait tells
+      *)
+        # hc says when it typed nothing (an output that has not settled, say): then nothing was sent.
+        if hc_nothing_typed; then term_b || true; refuse_b 3 "" "$(screen_tail)"; fi
+        # Otherwise it may still have been typed: the turn stays open, unconfirmed, with hc's error.
+        transition unconfirmed '{started: false}'
+        emit 8 "$(b_json "$(screen_tail)" | jq -c --argjson d "$(hc_detail)" \
+          '. + {error: {code: "hc_error", message: "hc send failed: the text may have been typed", detail: $d}}')" ;;
     esac
   fi
   settle_b "$deadline"
@@ -2132,6 +2244,9 @@ mcp_no_secret() {  # mcp_no_secret RES_JSON: 0 only when redaction data is valid
       | (any($vals[]; . as $t | any($s[]; . as $v | ($t | contains($v)))) | not)
     )' > /dev/null 2>&1
 }
+hc_nothing_typed() {  # hc's error says it typed nothing (its hint), so a failed send sent nothing
+  jq -e '(.error.hint // "") | contains("nothing was typed")' <<< "$HERR" > /dev/null 2>&1
+}
 hc_send_unsettled() {  # hc send exited 5 unavailable because terminal output had not settled (nothing typed)
   [ "$HSTATUS" = 5 ] && jq -e '
     .error.kind == "unavailable"
@@ -2149,7 +2264,7 @@ cmd_mcp() {
   [ "$(wf harness)" = codex ] || fail 64 usage "mcp is for mode B Codex workers; $ID runs $(wf harness)"
   # No path here changes the lifecycle: a refusal or a gone agent leaves the registry as it was.
   term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
-  if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked)$ ]]; then
+  if [ "$(delivered)" = true ] && [[ $(wf state) =~ ^(working|blocked|unconfirmed)$ ]]; then
     fail 64 turn_open "turn $(wf turn) is still open: wait for it to end first"
   fi
   # Settle on two identical raw screen reads 250 ms apart (with [hc] notes dropped), recheck dialog
@@ -2211,6 +2326,8 @@ cmd_mcp() {
       term_b || { AGENT_STATUS=gone; emit_b 4 "$(screen_tail)"; }
       continue
     fi
+    # Only Codex's empty composer takes the command (a draft, a menu or the document viewer would take it).
+    codex_input_ready "$norm" || emit_b 3 "$(cut_screen "$raw")"
     before=$raw
     # Delivery needs time left for hc send's start check and a read; otherwise nothing is sent (3).
     [ "$((deadline - $(now_ms)))" -ge "$((MCP_SEND_MS + READ_MS))" ] || emit_b 3 "$(cut_screen "$before")"

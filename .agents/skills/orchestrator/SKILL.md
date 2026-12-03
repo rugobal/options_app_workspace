@@ -341,6 +341,8 @@ Follow the owner's desktop app instructions in `~/.config/herdr-app/AGENTS.local
 
 On any route, give a task whose tests need hc to a non-Codex provider. A sandboxed Codex worker can neither reach herdr-core nor start a test core. If the worker setting allows only Codex, hold that task as in §2.
 
+A background `prompt` or `wait` that ends wakes you only if your harness continues on a background shell's exit; a Codex conductor's does not. Then keep your turn going while any of them runs: about every five minutes read each one's output and run `"<hc-worker>" status --run "<run>"`, and collect each result as it lands. End your turn only when none runs.
+
 **Mode A runs a headless worker in a tab by default.**
 
 1. Write the provider's command to `<run>/out/<id>.cmd` with `<id>` set to `<task>-<attempt>`. Use the provider's mode A recipe without output redirection. For headless Claude use `--output-format stream-json --verbose`. For DeepSeek add `--stream`. The runner sets the worker guard (`HC_SESSION=orch-worker-guard`, with `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET` and `HC_SOCKET` unset) for every worker, so a bare hc reaches the guard core.
@@ -356,7 +358,7 @@ On any route, give a task whose tests need hc to a non-Codex provider. A sandbox
 
    Keep `out/<id>.secrets.json` in place while the worker lives. If a result says `<withheld: redaction data missing>`, the file is missing or invalid. Ask the user to look at the tab. Never run `hc read` directly on a worker. It bypasses the script's terminal ownership check and secret redaction.
 
-   On 0 the agent reports idle or done. Codex can show folder trust without reporting any status. `start` checks its screen and waits out its welcome animation, about 15 seconds. On 3 run `"<hc-worker>" ready --run "<run>" --id "<id>"` to check again. On 5 read `screen` and follow step 3. On 4 the terminal is gone. Follow the stall rule.
+   On 0 the agent reports idle or done. Codex can show folder trust without reporting any status. `start` checks its screen and waits out its welcome animation, about 15 seconds. On 3 run `"<hc-worker>" ready --run "<run>" --id "<id>"` to check again. A Codex 3 with `not_ready` means its input is the user's, and nothing was typed: its document viewer is open (`viewer`), or a draft or menu fills its composer (`no_empty_composer`). Ask the user to close or send it, then run `ready`. On 5 read `screen` and follow step 3. On 4 the terminal is gone. Follow the stall rule.
 3. At a trust dialog in a checkout you made, use `"<hc-worker>" keys --run "<run>" --id "<id>" --keys "<keys>"`. Read the current selection before sending keys.
 
    - Claude asks “Is this a project you created or one you trust?” Select “Yes, I trust this folder” and press `enter` (`down enter` if “No, exit” is selected).
@@ -373,7 +375,8 @@ On any route, give a task whose tests need hc to a non-Codex provider. A sandbox
 5. In `out/<id>.prompt`, tell the worker to follow the brief at its absolute path, write `<run>/out/<id>/report.md` and end its turn. The prompt file takes up to 100000 bytes. Run `"<hc-worker>" prompt --run "<run>" --id "<id>" --text-file "<run>/out/<id>.prompt"` in background Bash with a 7200000 ms timeout. Record the task ID. For a delivered turn use `"<hc-worker>" wait --run "<run>" --id "<id>"` the same way.
 
    - On 0 hc's turn count advanced and the worker wrote a non-empty report during this turn. Collect it.
-   - On 3 or 5 check `delivered`. If false, the agent was busy, silent, in error or out of time (3), or at a dialog (5). Handle the dialog if present, run `ready` and resend the same prompt after exit 0. If true, the turn is open. Answer any dialog on 5, then `wait`. On 64 `turn_open`, a second prompt was refused. Follow the original turn with `wait`. If a send fails with exit 1 and delivery is unclear, inspect `status` and wait for any open turn before sending again.
+   - On 3 or 5 check `delivered`. If false, nothing was typed: the agent was busy, silent, in error, out of time or not at its empty input (3, `not_ready` as in step 2), or at a dialog (5). Handle the dialog if present, run `ready` and resend the same prompt after exit 0. If true, the turn is open. Answer any dialog on 5, then `wait`. On 64 `turn_open`, a second prompt was refused. Follow the original turn with `wait`.
+   - On 8 the prompt was typed, or may have been, but no turn started within the start check (`state: "unconfirmed"`, `started: false`). The text may sit in the agent's input. The turn is open: run `wait` the same way, and keep the same prompt unsent. `wait` collects a turn that starts late (0). A 6 with `started: false` means the prompt never started: read `screen`, and prompt again only once it shows the agent's input empty. For Codex, `prompt` refuses with 3 `not_ready` while text fills its composer.
    - Both commands take `--grace MS` for an agent that stops working without a report. The default is 300000 ms from the later of delivery and the last status change. A visible background-task footer, such as agy's `1 task(s)`, holds the turn even at `--grace 0`. A timeout still returns 3. A new wait can lose the grace from a footer that just disappeared.
    - On 6 the grace elapsed without this turn's report. Read `screen` before prompting for what remains. With `agent_status: "error"`, inspect the failure. A prompt to an agent still in error returns 3 undelivered. Treat a persistent error or exit 4 (worker gone) as a stall.
 
