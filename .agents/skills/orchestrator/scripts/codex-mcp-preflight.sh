@@ -19,7 +19,7 @@
 #   `codex … features list`    whether each feature the list turns off reads false: `apps` (the
 #                              connectors), `image_generation`, `plugins`, `remote_plugin`,
 #                              `plugin_sharing`, `browser_use`, `browser_use_external`, `computer_use`,
-#                              `in_app_browser`, `skill_search` and `skill_mcp_dependency_install`; a
+#                              `in_app_browser` and `skill_mcp_dependency_install`; a
 #                              feature this Codex version doesn't list, or marks removed, is a mismatch;
 #   `codex … app-server`       `config/read` from an app server that runs only for that request (no
 #                              thread, no turn, no MCP server started; it ends when its input closes):
@@ -92,7 +92,7 @@ MISMATCH=()
 # The features a worker's arguments turn off: each must be listed by this Codex version, not marked
 # removed, and read false. `plugins` may read true, but only for a give-back of a plugin's server.
 FEATURES=(apps image_generation plugins remote_plugin plugin_sharing browser_use browser_use_external
-  computer_use in_app_browser skill_search skill_mcp_dependency_install)
+  computer_use in_app_browser skill_mcp_dependency_install)
 FEATURE_LABELS='{"apps": "apps (the connectors)", "image_generation": "image generation"}'
 CONFIG=()   # the pairs from a mode B args file
 if [ -n "$ARGS_FILE" ]; then
