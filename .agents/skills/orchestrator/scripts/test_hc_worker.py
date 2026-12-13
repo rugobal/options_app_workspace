@@ -2606,44 +2606,44 @@ class HcWorkerTest(unittest.TestCase):
         rc, ca = self.run_script('close', '--run', str(run_dir), '--id', 'HA1-1', conductor=cond)
         self.assertEqual((rc, ca['error']['code'], ca['route'], ca['pane_closed'], ca['worker']),
                          (64, 'herdr_worker', 'herdr', False, 'herdr_worker'), ca)
+        self.assertNotIn('herdr-worker.sh', ca['error']['message'])
+        self.assertIn('Herdr route', ca['error']['message'])
+        self.assertIn('owner', ca['error']['message'])
         rc, cb = self.run_script('close', '--run', str(run_dir), '--id', 'HB1-1', conductor=cond)
         self.assertEqual((rc, cb['error']['code'], cb['route'], cb['pane_closed'], cb['worker']),
                          (64, 'herdr_worker', 'herdr', False, 'herdr_worker'), cb)
+        self.assertNotIn('herdr-worker.sh', cb['error']['message'])
+        self.assertIn('Herdr route', cb['error']['message'])
+        self.assertIn('owner', cb['error']['message'])
         rc, c0 = self.run_script('close', '--run', str(run_dir), '--id', 'HC0-1', conductor=cond)
         self.assertEqual((rc, c0.get('already_closed')), (0, True), c0)
         self.assertTrue(pgid_alive(herdr_pgid))
         self.assertEqual(self.worker(run_dir, 'HA1-1'), ha_entry)
         self.assertEqual(self.worker(run_dir, 'HB1-1'), hb_entry)
 
-        # close --all closes hc workers, leaves live Herdr workers alive and unchanged, and reports them (exit 1).
+        # close --all closes hc workers, leaves open Herdr workers alive and unchanged, lists them in
+        # herdr_left_open with route=herdr and no error, and exits 0.
         rc, call = self.run_script('close', '--run', str(run_dir), '--all', conductor=cond, timeout=60)
-        self.assertEqual((rc, call['error']['code']), (1, 'herdr_worker'), call)
+        self.assertEqual(rc, 0, call)
+        self.assertEqual(call.get('herdr_left_open'), ['HA1-1', 'HB1-1'], call)
         cby = {w['id']: w for w in call['workers']}
         self.assertEqual((cby['HC1-1']['state'], cby['HC1-1']['pane_closed']), ('closed', True), cby['HC1-1'])
         self.assertEqual((cby['HC0-1']['state'], cby['HC0-1'].get('already_closed')), ('closed', True), cby['HC0-1'])
         self.assertNotIn('error', cby['HC0-1'])
         self.assertEqual((cby['HA1-1']['state'], cby['HA1-1']['route'], cby['HA1-1']['pane_closed'],
-                          cby['HA1-1']['worker'], cby['HA1-1']['error']['code']),
-                         ('running', 'herdr', False, 'herdr_worker', 'herdr_worker'), cby['HA1-1'])
+                          cby['HA1-1']['worker']),
+                         ('running', 'herdr', False, 'herdr_worker'), cby['HA1-1'])
+        self.assertNotIn('error', cby['HA1-1'])
         self.assertEqual((cby['HB1-1']['state'], cby['HB1-1']['route'], cby['HB1-1']['pane_closed'],
-                          cby['HB1-1']['worker'], cby['HB1-1']['error']['code']),
-                         ('working', 'herdr', False, 'herdr_worker', 'herdr_worker'), cby['HB1-1'])
+                          cby['HB1-1']['worker']),
+                         ('working', 'herdr', False, 'herdr_worker'), cby['HB1-1'])
+        self.assertNotIn('error', cby['HB1-1'])
         self.assertTrue(pgid_alive(herdr_pgid))
         self.assertEqual(self.worker(run_dir, 'HA1-1'), ha_entry)
         self.assertEqual(self.worker(run_dir, 'HB1-1'), hb_entry)
         self.assertEqual(self.worker(run_dir, 'HC0-1'), hc0_entry)
         self.assertEqual(self.worker(run_dir, 'HC1-1')['state'], 'closed')
         self.assertNotEqual(self.hc('get', '--json', hc_pane, check=False).returncode, 0)
-
-        # Once all Herdr entries in a mixed registry are closed, close --all exits 0 cleanly.
-        reg2 = json.loads(reg_path.read_text())
-        for w in reg2['workers']:
-            if w['id'] in ('HA1-1', 'HB1-1'):
-                w['state'] = 'closed'
-        reg_path.write_text(json.dumps(reg2))
-        rc, call2 = self.run_script('close', '--run', str(run_dir), '--all', conductor=cond)
-        self.assertEqual(rc, 0, call2)
-        self.assertTrue(all(w.get('already_closed') is True for w in call2['workers']))
 
 
 if __name__ == '__main__':
