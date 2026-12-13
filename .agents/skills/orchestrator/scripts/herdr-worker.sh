@@ -86,11 +86,11 @@
 #   never closes a tab or a workspace itself.
 #
 # Ownership. The registry <run>/workers.json records the canonical run path; a registry whose path is
-# not --run is refused. A stored pane is the worker's only while Herdr shows it with the recorded
-# terminal_id in the recorded workspace, and a mode B pane only while it hosts the recorded agent; a
-# process group is the worker's only while its leader has the recorded start time, checked again
-# before every delayed signal. Agent names carry the run: <run slug>-<4 hex of the run path>-<id>-<harness>,
-# at most 32 characters.
+# not --run (foreign_registry) or that records a herdr-core session (hc_registry) is refused. A stored
+# pane is the worker's only while Herdr shows it with the recorded terminal_id in the recorded
+# workspace, and a mode B pane only while it hosts the recorded agent; a process group is the worker's
+# only while its leader has the recorded start time, checked again before every delayed signal. Agent
+# names carry the run: <run slug>-<4 hex of the run path>-<id>-<harness>, at most 32 characters.
 #
 # Lifecycle (the registry's state). Mode A: starting, running, then finished (exit record, no stop
 # signal), stopped (exit record after a closed pane, Ctrl+C or TERM) or lost (the supervisor died
@@ -129,8 +129,9 @@
 #   5  mode B agent at a dialog: the JSON holds the visible screen.
 #   6  mode B agent settled without writing this turn's report.
 #   7  mode A worker lost: its supervisor died without an exit record; the exit code is unknown.
-#   64 usage error, unknown or duplicate id, closed worker, a wait after an undelivered prompt, or a
-#      registry from another run.
+#   64 usage error, unknown or duplicate id, closed worker, a wait after an undelivered prompt, a
+#      registry from another run (foreign_registry), or a registry that records a herdr-core session
+#      (hc_registry).
 set -Eeuo pipefail
 
 if [ "${HERDR_ENV:-}" != 1 ]; then
@@ -323,6 +324,17 @@ run_slug() {  # the run folder's name without its date, whole words up to 8 char
   printf '%s' "${slug:-run}"
 }
 
+check_reg_json() {  # check_reg_json JSON: verify run path and refuse a herdr-core registry
+  local owner reg_sess
+  owner=$(jq -r 'if type == "object" and (.workers | type) == "array" then (.run // "") else error("not a registry") end' <<< "$1" 2> /dev/null) ||
+    fail 1 corrupt_registry "$REG is not a worker registry"
+  [ "$owner" = "$RUN" ] ||
+    fail 64 foreign_registry "$REG was written for run $owner, not $RUN: a copied registry is refused"
+  reg_sess=$(jq -r 'if (.session // "") != "" then (.session | tostring) else empty end' <<< "$1" 2> /dev/null || true)
+  [ -z "$reg_sess" ] ||
+    fail 64 hc_registry "$REG records herdr-core session $reg_sess: run in a Herdr app terminal and use hc-worker.sh"
+}
+
 setup_run() {
   [ -d "$RUN" ] || fail 64 usage "--run is not a directory: $RUN"
   RUN=$(cd "$RUN" && pwd -P)
@@ -330,11 +342,7 @@ setup_run() {
   SLUG=$(run_slug)
   RUNTAG=$(printf '%s' "$RUN" | sha1sum | cut -c1-4)
   [ -s "$REG" ] || return 0
-  local owner
-  owner=$(jq -r 'if type == "object" and (.workers | type) == "array" then (.run // "") else error("not a registry") end' "$REG" 2> /dev/null) ||
-    fail 1 corrupt_registry "$REG is not a worker registry"
-  [ "$owner" = "$RUN" ] ||
-    fail 64 foreign_registry "$REG was written for run $owner, not $RUN: a copied registry is refused"
+  check_reg_json "$(< "$REG")"
 }
 
 LOCKED=0
@@ -356,7 +364,7 @@ reg_try() {  # reg_try [jq options...] FILTER: rewrite the registry; status 1, f
   local held=$LOCKED tmp=$REG.tmp.$BASHPID st=1
   if [ "$held" = 1 ] || { exec 9>> "$LOCK" && flock -w 60 9 && LOCKED=1; }; then
     if reg_read | jq "$@" > "$tmp" 2> /dev/null &&
-      jq -e --arg r "$RUN" 'type == "object" and (.workers | type) == "array" and .run == $r' "$tmp" > /dev/null 2>&1 &&
+      jq -e --arg r "$RUN" 'type == "object" and (.workers | type) == "array" and .run == $r and (.session // "") == ""' "$tmp" > /dev/null 2>&1 &&
       mv -f "$tmp" "$REG"; then
       st=0
     fi
@@ -369,10 +377,18 @@ reg_apply() { reg_try "$@" || fail 1 registry_write "could not rewrite $REG; it 
 
 W=""   # the current worker's registry entry
 load_worker() {
-  W=$(reg_read | jq -c --arg id "$ID" '.workers[] | select(.id == $id)')
+  local snap
+  snap=$(reg_read)
+  check_reg_json "$snap"
+  W=$(jq -c --arg id "$ID" '.workers[] | select(.id == $id)' <<< "$snap")
   [ -n "$W" ] || fail 64 unknown_id "no worker $ID in $REG"
 }
-reload_worker() { W=$(reg_read | jq -c --arg id "$ID" '.workers[] | select(.id == $id)'); }
+reload_worker() {
+  local snap
+  snap=$(reg_read)
+  check_reg_json "$snap"
+  W=$(jq -c --arg id "$ID" '.workers[] | select(.id == $id)' <<< "$snap")
+}
 wf() { jq -r --arg k "$1" '.[$k] // empty | if type == "object" or type == "array" then tojson else . end' <<< "$W"; }
 update_worker() {  # update_worker PATCH [jq options...]: merge PATCH (evaluated on the entry) into it
   local patch=$1
@@ -860,8 +876,11 @@ cmd_launch() {
       pgid: null, leader_start: null, state: "starting", exit_code: null, stop_signal: null,
       started_at: $t, ended_at: null, finished_at: null, shown: null}')
 
+  local reg_snap
   lock
-  [ -z "$(reg_read | jq -r --arg id "$ID" '.workers[] | select(.id == $id) | .id')" ] ||
+  reg_snap=$(reg_read)
+  check_reg_json "$reg_snap"
+  [ -z "$(jq -r --arg id "$ID" '.workers[] | select(.id == $id) | .id' <<< "$reg_snap")" ] ||
     fail 64 duplicate_id "worker $ID is already in $REG; a retry takes the next attempt number"
   rm -f "$PIDF" "$STARTF" "$EXITF"
   open_tab "$CWD" "$entry"
@@ -1145,8 +1164,11 @@ cmd_start() {
       session_id: null, state: "starting", turn: 0, delivered: null, report_turn: null, report_snapshot: null,
       prompted_at: null, started_at: $t, started_ms: $ms}')
 
+  local reg_snap
   lock
-  [ -z "$(reg_read | jq -r --arg id "$ID" '.workers[] | select(.id == $id) | .id')" ] ||
+  reg_snap=$(reg_read)
+  check_reg_json "$reg_snap"
+  [ -z "$(jq -r --arg id "$ID" '.workers[] | select(.id == $id) | .id' <<< "$reg_snap")" ] ||
     fail 64 duplicate_id "worker $ID is already in $REG; a retry takes the next attempt number"
   open_tab "$CWD" "$entry"
   unlock

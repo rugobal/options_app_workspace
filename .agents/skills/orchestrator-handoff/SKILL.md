@@ -59,7 +59,7 @@ Write `.scratch/orchestrator/next-session-prompt.md`:
 
 - the start command, when the standing instructions name one;
 - a short prompt: act as conductor with the orchestrator skill, read `standing-instructions.md`, `workers.md` and the run's `handover.md`, then that run's `ledger.md` and `rules.md`, and continue;
-- for tab workers, start the next conductor on the recorded route. On herdr-core use a terminal in the recorded hc session and run `hc-worker.sh status --run "<run>"`. On Herdr run `herdr-worker.sh status --run "<run>"`. Match every uncollected ledger attempt by ID to the registry and its `live` fields. Record each new background task ID in the ledger.
+- to adopt tab workers that still run, start the next conductor on the recorded route. New workers take the route the new conductor's own shell selects (orchestrator §4): the recorded route script is only a record of where the last conductor ran (a registry with a recorded herdr-core `session` stays on herdr-core for good). On herdr-core use a terminal in the recorded hc session and run `hc-worker.sh status --run "<run>"`. On Herdr run `herdr-worker.sh status --run "<run>"`. Match every uncollected ledger attempt by ID to the registry and its `live` fields. Record each new background task ID in the ledger.
 
   - `finished` (mode A) or `reported` (mode B): collect and check the result (orchestrator §6);
   - `running` (mode A), or `working` or `unconfirmed` (mode B): a fresh background `wait`; on its 8, orchestrator §4 herdr-core mode B step 5;

@@ -153,7 +153,8 @@
 # status reports what hc get says now (state, status, pid, exit_code) alongside the registry entry
 #   and pane_present, with supervisor_alive and exit_record (mode A) or hc's turn count and
 #   report_written_this_turn (mode B), and retries best-effort naming for unnamed tabs and an
-#   unnamed run space.
+#   unnamed run space. Open entries written by herdr-worker.sh (Herdr TUI) are reported with
+#   live.route "herdr" and pane_present null, and left alone.
 # close marks the worker closing, kills the verified terminal (hc kill: a hangup, then more), stops
 #   the verified process group (mode A: TERM, KILL after 5 s), stops any leftover own-uid process
 #   whose /proc/*/environ carries the worker terminal's HC_SCOPE (never the conductor's, another
@@ -163,8 +164,12 @@
 #   close gives no codex_cleanup.
 #   A close that failed or was cut short leaves closing and runs again. close --all carries on
 #   through every recorded worker after a per-worker hc error, returning all results and exiting 1
-#   if any failed (leaving failed workers closing). This script never closes a space or tab itself
-#   and never kills a terminal without the run's orch.run label and recorded pid.
+#   if any failed (leaving failed workers closing). Open entries written by herdr-worker.sh (Herdr
+#   TUI) are never signalled, closed or modified: close --id exits 64 (herdr_worker), and close
+#   --all closes hc workers, reports open Herdr entries with route "herdr" and error herdr_worker,
+#   and exits 1 (already-closed Herdr entries stay already_closed with no error). This script never
+#   closes a space or tab itself and never kills a terminal without the run's orch.run label and
+#   recorded pid.
 # mcp (mode B Codex) sends `/mcp verbose` to a ready Codex worker after two identical raw screen
 #   reads one read interval apart (250 ms, dropping boundary `[hc] ` note rows), through hc like
 #   prompt: `hc send --if idle` when idle, or an hc get then a plain send when done, rechecking for
@@ -199,6 +204,8 @@
 #
 # Ownership. The registry <run>/workers.json records the canonical run path and hc session; a
 # registry from another run (foreign_registry) or another hc session (other_session) is refused.
+# Entries written by herdr-worker.sh (Herdr TUI: workspace_id/terminal_id, no hc ownership fields)
+# are reported by status and left untouched (herdr_worker) by every action subcommand.
 # A stored terminal counts as ours only while hc get shows the recorded pid and orch.run=<run tag>,
 # and counts as present while its state is live (a lost kept terminal comes back as a shell at the
 # same address with another pid). Mode B checks that in the same call, before every send, key press
@@ -271,8 +278,9 @@
 # Exit status:
 #   0  done. wait: the worker finished (mode A: its own status is exit_code; mode B: the turn's report).
 #   1  hc or internal error (error.detail holds hc's error and exit_code), state_not_shown, close
-#      could not stop a worker, or mcp found a list on screen before sending (sent false), no new
-#      complete list after it (mcp_unreadable), or a turn opened (mcp_turn_opened).
+#      could not stop a worker (or close --all left an open Herdr TUI worker untouched), or mcp
+#      found a list on screen before sending (sent false), no new complete list after it
+#      (mcp_unreadable), or a turn opened (mcp_turn_opened).
 #   2  not inside herdr-core (HC_TERMINAL_ID unset, or hc missing: not_in_hc) or a required tool
 #      missing: dispatch with background Bash instead.
 #   3  timeout, nothing changed; start/ready: not ready within the time, or no time left to confirm
@@ -292,7 +300,8 @@
 #      start or ready overtaken by a delivered prompt (turn_open), a wait while a prompt or mcp still
 #      sends (delivering), a wait whose turn another call resolved and a newer one claimed
 #      (turn_moved), mcp while the agent works (agent_working), an --env item hc owns
-#      (env_reserved), foreign registry, or other_session.
+#      (env_reserved), foreign registry, other_session, or herdr_worker (an entry written by
+#      herdr-worker.sh, left untouched).
 set -Eeuo pipefail
 
 CONDUCTOR=${HC_TERMINAL_ID:-}
@@ -634,6 +643,13 @@ transition_try() {  # transition_try NEW PATCH [jq options...]: as transition, f
   reg_try --arg id "$ID" --arg new "$new" "$@" "$(lifecycle "$patch")" || true
 }
 public() { jq -c 'del(.token, .report_snapshot, .hc_scope)' <<< "$W"; }
+is_herdr_worker() {  # the current registry entry W was written by herdr-worker.sh (Herdr TUI), not hc-worker.sh
+  jq -e '(has("workspace_id") or has("terminal_id")) or ((has("terminal_pid") or has("hc_scope") or has("space") or has("launcher")) | not)' <<< "$W" > /dev/null
+}
+require_hc_worker() {  # refuse a Herdr TUI entry before any hc, process or registry action
+  ! is_herdr_worker ||
+    fail 64 herdr_worker "worker $ID belongs to Herdr TUI (herdr-worker.sh), not herdr-core: left untouched; manage it with herdr-worker.sh"
+}
 
 agent_name() {  # agent_name KIND: <run slug>-<run tag>-<id>-<kind>, lower case, at most 32 characters
   local n
@@ -2079,6 +2095,7 @@ cmd_ready() {
   parse_timeout 60000
   local deadline=$(($(now_ms) + T))
   load_worker
+  require_hc_worker
   mode_b_worker
   [ "$(delivered)" != true ] ||
     fail 64 usage "ready is for an agent with no delivered prompt (the first, or one refused at a dialog); after a delivered prompt use wait"
@@ -2089,6 +2106,7 @@ cmd_keys() {
   require --run "$RUN" --id "$ID" --keys "$KEYS"
   setup_run
   load_worker
+  require_hc_worker
   mode_b_worker
   local keys k
   read -ra keys <<< "$KEYS"
@@ -2138,6 +2156,7 @@ cmd_prompt() {
   parse_grace
   local deadline=$(($(now_ms) + T)) text="" cond=() ht hs
   load_worker
+  require_hc_worker
   mode_b_worker
   [ -f "$TEXT_FILE" ] || fail 64 usage "--text-file not found: $TEXT_FILE"
   [ -s "$TEXT_FILE" ] || fail 64 usage "--text-file is empty: $TEXT_FILE"
@@ -2345,6 +2364,7 @@ cmd_mcp() {
   parse_timeout 15000
   local deadline=$(($(now_ms) + T)) have_prev=0 previous="" norm before pre_turn raw res reason="" cond=()
   load_worker
+  require_hc_worker
   mode_b_worker
   [ "$(wf harness)" = codex ] || fail 64 usage "mcp is for mode B Codex workers; $ID runs $(wf harness)"
   claim_input
@@ -2517,6 +2537,7 @@ cmd_wait() {
   require --run "$RUN" --id "$ID"
   setup_run
   load_worker
+  require_hc_worker
   [ "$(wf state)" != closed ] || fail 64 closed "worker $ID is closed"
   if [ "$(wf mode)" = B ]; then
     mode_b_worker
@@ -2531,6 +2552,10 @@ live_json() {  # LIVE: what hc and the process table say now about the current w
   local present=false term=null ra=false fresh=false
   LIVE=null
   [ "$(wf state)" != closed ] || return 0
+  if is_herdr_worker; then
+    LIVE=$(jq -cn '{route: "herdr", pane_present: null, note: "Herdr TUI worker: inspect and manage with herdr-worker.sh"}')
+    return 0
+  fi
   if terminal_ours; then
     term=$(jq -c --arg m "$(wf mode)" '{state, status, pid, exit_code} + (if $m == "B" then {turn} else {} end)' <<< "$HOUT")
     if [ "$(jq -r '.state // empty' <<< "$HOUT")" = live ]; then
@@ -2605,6 +2630,7 @@ cmd_state() {
   setup_run
   case $STATE in working|blocked|idle) ;; *) fail 64 usage "--state must be working, blocked or idle" ;; esac
   load_worker
+  require_hc_worker
   [ "$(wf mode)" = A ] || fail 64 usage "a mode B agent reports its own state"
   case $(wf state) in closed|closing) fail 64 closed "worker $ID is $(wf state)" ;; esac
   pane_present || emit 4 "$(jq -c '{id, state, pane_gone: true}' <<< "$W")"
@@ -2707,6 +2733,13 @@ close_one() {  # stop and close the current worker; sets CLOSE_RESULT and CLOSE_
   PANE_KILLED=false PANE_REMOVED=false PANE_ERR="" CLOSE_ERR=""
   if [ "$(wf state)" = closed ]; then
     already=true
+  elif is_herdr_worker; then
+    worker=herdr_worker
+    CLOSE_ERR=$(jq -cn --arg id "$ID" \
+      '{code: "herdr_worker", message: ("worker " + $id + " belongs to Herdr TUI (herdr-worker.sh), not herdr-core: left untouched; close it with herdr-worker.sh")}')
+    CLOSE_RESULT=$(jq -c --arg w "$worker" --argjson e "$CLOSE_ERR" \
+      '{id, state, route: "herdr", pane_id, pane_closed: false, worker: $w, error: $e}' <<< "$W")
+    return 0
   else
     # closing first: a wait that sees the worker end from here on reports the close, not a finish, and a
     # close that fails or is cut short leaves closing, so the next close runs all of this again.
@@ -2803,12 +2836,15 @@ cmd_close() {
     load_worker
     close_one
     if [ -n "$CLOSE_ERR" ]; then
+      if [ "$(jq -r '.code // empty' <<< "$CLOSE_ERR")" = herdr_worker ]; then
+        emit 64 "$CLOSE_RESULT"
+      fi
       emit 1 "$CLOSE_RESULT"
     fi
     emit 0 "$CLOSE_RESULT"
   fi
   [ -z "$ID" ] || fail 64 usage "close takes --id or --all, not both"
-  local snap items=() id failed=0 survived=0 other_err=0 result code msg
+  local snap items=() id failed=0 survived=0 herdr_skipped=0 other_err=0 result code msg
   snap=$(reg_read)
   check_reg_json "$snap"
   for id in $(jq -r '.workers[].id' <<< "$snap"); do
@@ -2818,7 +2854,13 @@ cmd_close() {
     items+=("$CLOSE_RESULT")
     if [ -n "$CLOSE_ERR" ]; then
       failed=1
-      if [ "$(jq -r .worker <<< "$CLOSE_RESULT")" = survived ]; then survived=1; else other_err=1; fi
+      if [ "$(jq -r .worker <<< "$CLOSE_RESULT")" = survived ]; then
+        survived=1
+      elif [ "$(jq -r '.code // empty' <<< "$CLOSE_ERR")" = herdr_worker ]; then
+        herdr_skipped=1
+      else
+        other_err=1
+      fi
     fi
   done
   result=$(printf '%s\n' "${items[@]}" | jq -cs '{workers: map(select(. != null))}')
@@ -2826,9 +2868,12 @@ cmd_close() {
     if [ "$other_err" = 1 ]; then
       code=close_failed
       msg="one or more workers could not be closed; failed entries stay closing"
-    else
+    elif [ "$survived" = 1 ]; then
       code=worker_survived
       msg="a worker process group or scope outlived TERM and KILL"
+    else
+      code=herdr_worker
+      msg="one or more open workers belong to Herdr TUI (herdr-worker.sh) and were left untouched; close them with herdr-worker.sh"
     fi
     emit 1 "$(jq -c --arg c "$code" --arg m "$msg" '{error: {code: $c, message: $m}} + .' <<< "$result")"
   fi

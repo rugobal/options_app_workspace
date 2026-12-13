@@ -2457,6 +2457,194 @@ class HcWorkerTest(unittest.TestCase):
         rc, p1 = self.prompt(run_dir, cond, 'Q1-1', 'work')
         self.assertEqual((rc, p1['turn']), (0, 1), p1)
 
+    def test_43_herdr_tui_entries_reported_and_left_alone(self):
+        cond = self.start_fake_terminal('cond-h43', {'herdr.space': 'sp-h43'})
+        run_dir = self.make_run('herdrmix')
+        cmd = self.write_cmd(run_dir, 'hc1', 'sleep 300\n')
+        rc, hc_w = self.run_script(
+            'launch', '--run', str(run_dir), '--id', 'HC1-1', '--label', 'HC1 plain',
+            '--cwd', str(run_dir), '--harness', 'plain', '--cmd-file', str(cmd),
+            conductor=cond,
+        )
+        self.assertEqual(rc, 0, hc_w)
+        hc_pane = hc_w['pane_id']
+        self.addCleanup(self.cleanup_terminal, hc_pane)
+        hc_pgid = hc_w['pgid']
+        self.addCleanup(lambda: (os.killpg(hc_pgid, signal.SIGKILL) if pgid_alive(hc_pgid) else None))
+
+        # Simulate a live Herdr TUI mode A worker's process group (in its own session/group).
+        herdr_proc = subprocess.Popen(
+            ['sleep', '300'],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        herdr_pgid = herdr_proc.pid
+        herdr_lstart = proc_start(herdr_pgid)
+        self.assertIsNotNone(herdr_lstart)
+
+        def cleanup_herdr_proc():
+            try:
+                os.killpg(herdr_pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                herdr_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+        self.addCleanup(cleanup_herdr_proc)
+
+        out_dir = run_dir / 'out'
+        out_dir.mkdir(exist_ok=True)
+        (out_dir / 'HA1-1.started').write_text(json.dumps({
+            'token': 'deadbeefcafe',
+            'supervisor_pid': herdr_pgid,
+            'supervisor_start': herdr_lstart,
+            'pgid': herdr_pgid,
+            'leader_start': herdr_lstart,
+        }) + '\n')
+
+        ha_entry = {
+            'id': 'HA1-1',
+            'label': 'HA1 plain',
+            'harness': 'plain',
+            'mode': 'A',
+            'agent_name': 'herdrmix-0000-ha1-1-plain',
+            'checkout': str(run_dir.resolve()),
+            'cmd_file': str(cmd),
+            'runner': str(out_dir / 'HA1-1.sh'),
+            'out_log': str(out_dir / 'HA1-1.log'),
+            'out_err': None,
+            'token': 'deadbeefcafe',
+            'pgid': herdr_pgid,
+            'leader_start': herdr_lstart,
+            'state': 'running',
+            'exit_code': None,
+            'stop_signal': None,
+            'started_at': '2026-12-13T10:00:00+01:00',
+            'ended_at': None,
+            'finished_at': None,
+            'shown': None,
+            'workspace_id': 'w1',
+            'tab_id': 'w1:t1',
+            'pane_id': 'w1:p1',
+            'terminal_id': 'herdr-term-a1',
+        }
+        hb_entry = {
+            'id': 'HB1-1',
+            'label': 'HB1 codex',
+            'harness': 'codex',
+            'mode': 'B',
+            'agent_name': 'herdrmix-0000-hb1-1-codex',
+            'checkout': str(run_dir.resolve()),
+            'report': str(out_dir / 'HB1-1' / 'report.md'),
+            'session_id': None,
+            'state': 'working',
+            'turn': 1,
+            'delivered': True,
+            'report_turn': None,
+            'report_snapshot': 'absent',
+            'prompted_at': '2026-12-13T10:00:00+01:00',
+            'started_at': '2026-12-13T10:00:00+01:00',
+            'started_ms': 1797152400000,
+            'workspace_id': 'w1',
+            'tab_id': 'w1:t2',
+            'pane_id': 'w1:p2',
+            'terminal_id': 'herdr-term-b1',
+        }
+        hc0_entry = {
+            'id': 'HC0-1',
+            'label': 'HC0 claude',
+            'harness': 'claude',
+            'mode': 'B',
+            'agent_name': 'herdrmix-0000-hc0-1-claude',
+            'checkout': str(run_dir.resolve()),
+            'report': str(out_dir / 'HC0-1' / 'report.md'),
+            'session_id': None,
+            'state': 'closed',
+            'turn': 1,
+            'delivered': True,
+            'report_turn': 1,
+            'report_snapshot': 'absent',
+            'prompted_at': '2026-12-13T09:00:00+01:00',
+            'started_at': '2026-12-13T09:00:00+01:00',
+            'started_ms': 1797148800000,
+            'workspace_id': 'w1',
+            'tab_id': 'w1:t0',
+            'pane_id': 'w1:p0',
+            'terminal_id': 'herdr-term-c0',
+        }
+
+        reg_path = run_dir / 'workers.json'
+        reg = json.loads(reg_path.read_text())
+        reg['workers'] = [hc0_entry, ha_entry, hb_entry] + reg['workers']
+        reg_path.write_text(json.dumps(reg))
+
+        # status reports open Herdr TUI entries as route=herdr without probing hc, and keeps closed entries live=null.
+        rc, st = self.run_script('status', '--run', str(run_dir), conductor=cond)
+        self.assertEqual(rc, 0, st)
+        by_id = {w['id']: w for w in st['workers']}
+        self.assertEqual(by_id['HA1-1']['live']['route'], 'herdr', by_id['HA1-1'])
+        self.assertIsNone(by_id['HA1-1']['live']['pane_present'])
+        self.assertEqual(by_id['HB1-1']['live']['route'], 'herdr', by_id['HB1-1'])
+        self.assertIsNone(by_id['HB1-1']['live']['pane_present'])
+        self.assertIsNone(by_id['HC0-1']['live'])
+        self.assertIs(by_id['HC1-1']['live']['pane_present'], True)
+
+        # wait refuses both open Herdr TUI entries (64 herdr_worker) and leaves them untouched.
+        rc, wa = self.run_script('wait', '--run', str(run_dir), '--id', 'HA1-1', '--timeout', '2000', conductor=cond)
+        self.assertEqual((rc, wa['error']['code']), (64, 'herdr_worker'), wa)
+        rc, wb = self.run_script('wait', '--run', str(run_dir), '--id', 'HB1-1', '--timeout', '2000', '--grace', '0', conductor=cond)
+        self.assertEqual((rc, wb['error']['code']), (64, 'herdr_worker'), wb)
+        self.assertTrue(pgid_alive(herdr_pgid))
+        self.assertEqual(self.worker(run_dir, 'HA1-1'), ha_entry)
+        self.assertEqual(self.worker(run_dir, 'HB1-1'), hb_entry)
+
+        # close --id refuses open Herdr entries without killing or changing them; already-closed stays ok.
+        rc, ca = self.run_script('close', '--run', str(run_dir), '--id', 'HA1-1', conductor=cond)
+        self.assertEqual((rc, ca['error']['code'], ca['route'], ca['pane_closed'], ca['worker']),
+                         (64, 'herdr_worker', 'herdr', False, 'herdr_worker'), ca)
+        rc, cb = self.run_script('close', '--run', str(run_dir), '--id', 'HB1-1', conductor=cond)
+        self.assertEqual((rc, cb['error']['code'], cb['route'], cb['pane_closed'], cb['worker']),
+                         (64, 'herdr_worker', 'herdr', False, 'herdr_worker'), cb)
+        rc, c0 = self.run_script('close', '--run', str(run_dir), '--id', 'HC0-1', conductor=cond)
+        self.assertEqual((rc, c0.get('already_closed')), (0, True), c0)
+        self.assertTrue(pgid_alive(herdr_pgid))
+        self.assertEqual(self.worker(run_dir, 'HA1-1'), ha_entry)
+        self.assertEqual(self.worker(run_dir, 'HB1-1'), hb_entry)
+
+        # close --all closes hc workers, leaves live Herdr workers alive and unchanged, and reports them (exit 1).
+        rc, call = self.run_script('close', '--run', str(run_dir), '--all', conductor=cond, timeout=60)
+        self.assertEqual((rc, call['error']['code']), (1, 'herdr_worker'), call)
+        cby = {w['id']: w for w in call['workers']}
+        self.assertEqual((cby['HC1-1']['state'], cby['HC1-1']['pane_closed']), ('closed', True), cby['HC1-1'])
+        self.assertEqual((cby['HC0-1']['state'], cby['HC0-1'].get('already_closed')), ('closed', True), cby['HC0-1'])
+        self.assertNotIn('error', cby['HC0-1'])
+        self.assertEqual((cby['HA1-1']['state'], cby['HA1-1']['route'], cby['HA1-1']['pane_closed'],
+                          cby['HA1-1']['worker'], cby['HA1-1']['error']['code']),
+                         ('running', 'herdr', False, 'herdr_worker', 'herdr_worker'), cby['HA1-1'])
+        self.assertEqual((cby['HB1-1']['state'], cby['HB1-1']['route'], cby['HB1-1']['pane_closed'],
+                          cby['HB1-1']['worker'], cby['HB1-1']['error']['code']),
+                         ('working', 'herdr', False, 'herdr_worker', 'herdr_worker'), cby['HB1-1'])
+        self.assertTrue(pgid_alive(herdr_pgid))
+        self.assertEqual(self.worker(run_dir, 'HA1-1'), ha_entry)
+        self.assertEqual(self.worker(run_dir, 'HB1-1'), hb_entry)
+        self.assertEqual(self.worker(run_dir, 'HC0-1'), hc0_entry)
+        self.assertEqual(self.worker(run_dir, 'HC1-1')['state'], 'closed')
+        self.assertNotEqual(self.hc('get', '--json', hc_pane, check=False).returncode, 0)
+
+        # Once all Herdr entries in a mixed registry are closed, close --all exits 0 cleanly.
+        reg2 = json.loads(reg_path.read_text())
+        for w in reg2['workers']:
+            if w['id'] in ('HA1-1', 'HB1-1'):
+                w['state'] = 'closed'
+        reg_path.write_text(json.dumps(reg2))
+        rc, call2 = self.run_script('close', '--run', str(run_dir), '--all', conductor=cond)
+        self.assertEqual(rc, 0, call2)
+        self.assertTrue(all(w.get('already_closed') is True for w in call2['workers']))
+
 
 if __name__ == '__main__':
     unittest.main()
