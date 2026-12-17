@@ -35,11 +35,17 @@
     --p-black-a25: rgba(0, 0, 0, 0.25);
     --p-black-a38: rgba(0, 0, 0, 0.38);
     --p-black-a54: rgba(0, 0, 0, 0.54);
+    --p-black-a60: rgba(0, 0, 0, 0.6);
     --p-black-a65: rgba(0, 0, 0, 0.65);
+    --p-black-a87: rgba(0, 0, 0, 0.87);
+    --p-brown-72: #ebe6e4;
+    --p-brown-550: #6d4c41;
+    --p-cobalt-58: #dfeefb;
     --p-cobalt-360: #6192b8;
     --p-cobalt-425: #2a78d6;
     --p-cobalt-435-a14: rgba(25, 118, 210, 0.14);
     --p-cobalt-452: #1b75bb;
+    --p-cobalt-484: #176ab3;
     --p-cobalt-503: #1565a8;
     --p-cobalt-512: #1460ac;
     --p-cobalt-583: #124f81;
@@ -48,6 +54,7 @@
     --p-graphite-581: #4c4c52;
     --p-graphite-637: #3d3d44;
     --p-gray-11: #fffafa;
+    --p-gray-15: #fafafa;
     --p-gray-19: #f7f9fb;
     --p-gray-22: #f5f8fb;
     --p-gray-30: #f5f5f5;
@@ -65,26 +72,45 @@
     --p-gray-605: #444746;
     --p-gray-679: #333333;
     --p-gray-832: rgb(15, 15, 15);
+    --p-green-52: #e5f2e5;
     --p-green-369: #549f2d;
     --p-green-477-a14: rgba(46, 125, 50, 0.14);
+    --p-green-494: #327635;
     --p-green-525: #286d2c;
+    --p-indigo-74: #e3e6f3;
+    --p-indigo-549: #3949ab;
+    --p-lime-28: #f6f8e2;
+    --p-lime-472: #6c711d;
     --p-magenta-440: #b53e95;
+    --p-orange-22: #fff6ee;
+    --p-orange-41: #feefdb;
+    --p-orange-118: #f0d2b8;
     --p-orange-255-a12: rgba(251, 140, 0, 0.12);
     --p-orange-323-a14: rgba(237, 108, 2, 0.14);
     --p-orange-329: #eb6834;
+    --p-orange-474: #9c5700;
     --p-orange-491: #a54400;
     --p-orange-493: #9f4901;
     --p-orange-502: #8a5424;
+    --p-pink-48: #fde9f0;
+    --p-pink-469: #a84566;
+    --p-red-28: #fdf3f2;
+    --p-red-65: #fbe3e3;
     --p-red-430-a06: rgba(222, 14, 31, 0.06);
     --p-red-430-a10: rgba(222, 14, 31, 0.1);
     --p-red-430: rgb(222, 14, 31);
     --p-red-432-a14: rgba(211, 47, 47, 0.14);
+    --p-red-473b: #bc2f2b;
     --p-red-490-a11: rgba(176, 52, 40, 0.11);
     --p-red-498: #b32626;
     --p-red-505: #b80a18;
+    --p-red-531: #9c2f27;
     --p-red-536: #9b2c22;
     --p-red-566: #99091a;
+    --p-slate-9: #fbfcfd;
+    --p-slate-28: #f3f6f9;
     --p-slate-37: #f0f3f7;
+    --p-slate-38: #eef3f8;
     --p-slate-41: #eef2f6;
     --p-slate-43: #eaf2f9;
     --p-slate-53: #e9eef3;
@@ -96,14 +122,18 @@
     --p-slate-87: #dce3eb;
     --p-slate-113: #d5dae4;
     --p-slate-135: #c9d4df;
+    --p-slate-149: #c7cfd8;
     --p-slate-174: #c3c6cc;
+    --p-slate-179: #b9c6d3;
     --p-slate-182: #b9c5d1;
     --p-slate-190: #b9c2cc;
     --p-slate-209: #b3bcc6;
     --p-slate-235: #a9b4c0;
     --p-slate-283: #9aa5b1;
     --p-slate-292: #98a2ad;
+    --p-slate-332: #8a96a3;
     --p-slate-374: #788a9d;
+    --p-slate-427: #6b7a89;
     --p-slate-431: #68798b;
     --p-slate-461: #5f7084;
     --p-slate-498: #5b6475;
@@ -111,6 +141,7 @@
     --p-slate-546-a14: rgba(69, 90, 100, 0.14);
     --p-slate-546: #455a64;
     --p-slate-558: #445566;
+    --p-slate-597: #3d4a57;
     --p-slate-631: #3c4043;
     --p-slate-635: #33404d;
     --p-slate-705: #2a2d30;
@@ -122,14 +153,18 @@
     --p-slate-738: #212529;
     --p-slate-739: #1f2430;
     --p-slate-754: #1e2125;
+    --p-teal-65: #dbeeed;
     --p-teal-469-a08: rgba(25, 125, 108, 0.08);
     --p-teal-469-a12: rgba(25, 125, 108, 0.12);
     --p-teal-469-a14: rgba(25, 125, 108, 0.14);
     --p-teal-469: rgb(25, 125, 108);
     --p-teal-483-a14: rgba(0, 121, 107, 0.14);
+    --p-teal-501: #007367;
     --p-teal-527: #006b5e;
     --p-teal-531: #14695b;
+    --p-violet-76: #efe0f3;
     --p-violet-165: #c9c3ea;
+    --p-violet-510: #8e24aa;
     --p-violet-529: #6e34b3;
     --p-violet-570: #4a3f99;
     --p-white-a35: rgba(255, 255, 255, 0.35);
@@ -297,6 +332,69 @@
     --tp-column-rule: var(--p-gray-57);
     --tp-scroll-thumb: var(--p-black-a22);
 
+    /* Templates (list and #templateCard form): the current light values, with dark pairs from the
+       primary button edge, the secondary button edge, the disabled fill and words (51a), the
+       disabled ink and the recessed well. Light keeps no primary edge: its edge equals the fill. */
+    --templates-primary-edge: transparent;
+    --templates-outline-edge: var(--p-slate-179);
+    --templates-export-disabled-fill: var(--p-slate-149);
+    --templates-export-disabled-ink: var(--ink-on-accent);
+    --templates-empty-icon: var(--p-slate-283);
+    --templates-pack-notice-fill: var(--p-slate-28);
+    /* Configuration notice: the warning tone takes the issues box in dark; the error tone the
+       danger tint and text. */
+    --templates-notice-fill: var(--p-orange-22);
+    --templates-notice-edge: var(--p-orange-118);
+    --templates-notice-error-fill: var(--p-red-28);
+    --templates-notice-error-title: var(--p-red-531);
+    /* Form: MDC's own field ink, select band and the chevron; the grey strike cards and rows (the
+       recessed well in dark); the soft, time and Off words (muted ink in dark). */
+    --templates-field-ink: var(--p-black-a87);
+    --templates-field-ink-soft: var(--p-black-a60);
+    --templates-select-band: var(--p-gray-30);
+    --templates-select-band-disabled: var(--p-gray-15);
+    --templates-chevron: var(--p-slate-597);
+    --templates-card-fill: var(--p-slate-9);
+    --templates-time-hint: var(--p-slate-427);
+    --templates-off-ink: var(--p-slate-332);
+    /* The back button's hover and the open summary toggle (narrow windows). */
+    --templates-tool-hover: var(--p-slate-38);
+    /* The form's switches take the Switch twin's tokens; only the off edge differs in light. */
+    --templates-switch-off-edge: var(--p-slate-179);
+    /* The list's Rows per page menu and pager: today's caret, menu edge, option hover and selected fill, and the
+       disabled page link. */
+    --templates-caret: var(--p-black-a54);
+    --templates-menu-edge: var(--p-gray-139);
+    --templates-option-hover: var(--p-gray-37);
+    --templates-option-selected: var(--accent);
+    --templates-pager-disabled: var(--p-slate-209);
+    /* The ten tag colours as the form's preview chip draws them (R33): a tint and its text, at 4.5:1 or more. The
+       stored choice is still the colour's id and hex. Before a colour is picked the chip is the neutral one. */
+    --tag-red-tint: var(--p-red-65);
+    --tag-red-text: var(--p-red-473b);
+    --tag-pink-tint: var(--p-pink-48);
+    --tag-pink-text: var(--p-pink-469);
+    --tag-purple-tint: var(--p-violet-76);
+    --tag-purple-text: var(--p-violet-510);
+    --tag-indigo-tint: var(--p-indigo-74);
+    --tag-indigo-text: var(--p-indigo-549);
+    --tag-blue-tint: var(--p-cobalt-58);
+    --tag-blue-text: var(--p-cobalt-484);
+    --tag-teal-tint: var(--p-teal-65);
+    --tag-teal-text: var(--p-teal-501);
+    --tag-green-tint: var(--p-green-52);
+    --tag-green-text: var(--p-green-494);
+    --tag-lime-tint: var(--p-lime-28);
+    --tag-lime-text: var(--p-lime-472);
+    --tag-orange-tint: var(--p-orange-41);
+    --tag-orange-text: var(--p-orange-474);
+    --tag-brown-tint: var(--p-brown-72);
+    --tag-brown-text: var(--p-brown-550);
+    --tag-none-tint: var(--neutral-chip);
+    --tag-none-text: var(--ink-muted);
+    /* The tick on a chosen swatch too bright for a white one (lime, orange). Swatches keep one colour in both themes. */
+    --tag-swatch-tick-on-bright: var(--p-slate-738);
+
     /* Switch */
     --switch-off-border: var(--field-border);
     --switch-off-track: var(--surface-track);
@@ -441,10 +539,12 @@
     --p-amber-648: #49381b;
     --p-amber-664: #443418;
     --p-amber-684: #3e2f15;
-    --p-black-a60: rgba(0, 0, 0, 0.6);
+    --p-brown-275: #b3a29c;
+    --p-brown-688: #302f3d;
     --p-cobalt-122: #b2ddff;
     --p-cobalt-186: #8bc9ff;
     --p-cobalt-190: #87c8ff;
+    --p-cobalt-225: #81bcf0;
     --p-cobalt-260: #78b3d7;
     --p-cobalt-266: #5db0f6;
     --p-cobalt-279: #50acf6;
@@ -452,6 +552,7 @@
     --p-cobalt-443: #0078c4;
     --p-cobalt-488: #0069b4;
     --p-cobalt-561: #1c5683;
+    --p-cobalt-637: #1c3f67;
     --p-cobalt-649: #173c63;
     --p-cobalt-666: #163956;
     --p-cobalt-669: #14375a;
@@ -460,21 +561,33 @@
     --p-graphite-66: #e6e9f2;
     --p-green-174: #85de93;
     --p-green-210: #6dd39c;
+    --p-green-226: #8ec691;
     --p-green-411: #439230;
+    --p-green-637: #25453e;
     --p-green-664: #203f27;
+    --p-indigo-270: #9ca4d5;
+    --p-indigo-685: #232e58;
+    --p-lime-167: #cad254;
+    --p-lime-585: #465039;
     --p-magenta-379: #c35aa4;
     --p-magenta-729: #2e222e;
     --p-orange-181: #feb073;
+    --p-orange-189: #fcaf4d;
     --p-orange-200: #e8b181;
     --p-orange-378: #d95926;
     --p-orange-480: #8d5c37;
+    --p-orange-611: #55402c;
     --p-orange-659: #502f17;
+    --p-pink-205: #f69ebb;
+    --p-pink-625: #523552;
+    --p-red-247: #f0908e;
     --p-red-250: #ff8386;
     --p-red-256: #f58a74;
     --p-red-256b-a12: rgba(255, 128, 128, 0.12);
     --p-red-256b-a18: rgba(255, 128, 128, 0.18);
     --p-red-431: #d0353b;
     --p-red-473: #c0262e;
+    --p-red-660: #502a39;
     --p-red-665: #532828;
     --p-red-666: #512a22;
     --p-slate-25: #f4f7fc;
@@ -511,11 +624,15 @@
     --p-teal-183-a13: rgba(88, 222, 186, 0.13);
     --p-teal-183-a18: rgba(88, 222, 186, 0.18);
     --p-teal-189: #48deb3;
+    --p-teal-254: #70bdb5;
+    --p-teal-656: #143f4c;
     --p-teal-666: #193f2d;
     --p-violet-151: #d5c3f8;
+    --p-violet-266: #c792d5;
     --p-violet-335: #a577eb;
     --p-violet-480: #6f5f8e;
     --p-violet-666: #3b2f51;
+    --p-violet-684: #392558;
 
     /* Surfaces */
     --surface-ground: var(--p-slate-783);
@@ -636,6 +753,54 @@
     --tp-option-hover-fill: var(--control-hover);
     --tp-column-rule: var(--rule);
     --tp-scroll-thumb: var(--scrollbar-thumb);
+
+    /* Templates. The select band is the standard field's own transparent label row. */
+    --templates-primary-edge: var(--btn-primary-edge);
+    --templates-outline-edge: var(--rule);
+    --templates-export-disabled-fill: var(--surface-track);
+    --templates-export-disabled-ink: var(--btn-disabled-ink);
+    --templates-empty-icon: var(--ink-disabled);
+    --templates-pack-notice-fill: var(--surface-sunken);
+    --templates-notice-fill: var(--issues-tint);
+    --templates-notice-edge: var(--issues-rule);
+    --templates-notice-error-fill: var(--status-danger-tint);
+    --templates-notice-error-title: var(--status-danger-text);
+    --templates-field-ink: var(--ink);
+    --templates-field-ink-soft: var(--ink-muted);
+    --templates-select-band: transparent;
+    --templates-select-band-disabled: transparent;
+    --templates-chevron: var(--field-label-ink);
+    --templates-card-fill: var(--surface-sunken);
+    --templates-time-hint: var(--ink-muted);
+    --templates-off-ink: var(--ink-muted);
+    --templates-tool-hover: var(--control-hover);
+    --templates-switch-off-edge: var(--switch-off-border);
+    --templates-caret: var(--field-label-ink);
+    --templates-menu-edge: var(--menu-border);
+    --templates-option-hover: var(--control-hover);
+    --templates-option-selected: var(--accent-fill);
+    --templates-pager-disabled: var(--ink-disabled);
+    /* Tag preview chips: a deep tint of the colour with a light text. */
+    --tag-red-tint: var(--p-red-660);
+    --tag-red-text: var(--p-red-247);
+    --tag-pink-tint: var(--p-pink-625);
+    --tag-pink-text: var(--p-pink-205);
+    --tag-purple-tint: var(--p-violet-684);
+    --tag-purple-text: var(--p-violet-266);
+    --tag-indigo-tint: var(--p-indigo-685);
+    --tag-indigo-text: var(--p-indigo-270);
+    --tag-blue-tint: var(--p-cobalt-637);
+    --tag-blue-text: var(--p-cobalt-225);
+    --tag-teal-tint: var(--p-teal-656);
+    --tag-teal-text: var(--p-teal-254);
+    --tag-green-tint: var(--p-green-637);
+    --tag-green-text: var(--p-green-226);
+    --tag-lime-tint: var(--p-lime-585);
+    --tag-lime-text: var(--p-lime-167);
+    --tag-orange-tint: var(--p-orange-611);
+    --tag-orange-text: var(--p-orange-189);
+    --tag-brown-tint: var(--p-brown-688);
+    --tag-brown-text: var(--p-brown-275);
 
     /* Switch */
     --switch-off-thumb: var(--ink-muted);
