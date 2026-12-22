@@ -38,11 +38,9 @@ Mark a line by changing `- [ ]` to `- [x]`, add the date and a one-line result o
 - [ ] C3 — SPX iron condor, Stop on Short Leg/s, REL
 - [ ] C4 — SPX iron condor, Stop on Short Leg/s, Trail
 
-## D. Stop on Short Leg/s — other markets (routing classes never seen on Paper)
+## D. Other markets — not on this list
 
-- [ ] D1 — ES (futures option) vertical, Stop on Short Leg/s, Relative OCO
-- [ ] D2 — MNQ (futures option) vertical, Stop on Short Leg/s, Relative OCO
-- [ ] D3 — ESTX50 (Eurex index option) vertical, Stop on Short Leg/s, Relative OCO
+ES, MNQ and ESTX50 scoped stops keep their early refusal at template save: the stop route admits SMART options (SPX, SPY, QQQ) only, so those venues have nothing to test yet. Their refusal sentence is unchanged.
 
 ## E. Stop on Sides (iron shapes + double calendar; split take-profits or no take-profit)
 
