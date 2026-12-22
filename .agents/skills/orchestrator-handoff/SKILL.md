@@ -36,7 +36,7 @@ Done when: every background-route worker has finished, you have checked every re
 Write `runs/<run>/handover.md` with only what the ledger and the repos do not already hold, pointing to them for the rest:
 
 - the state in a few lines: what is integrated and where, what is held and why;
-- the exact next step;
+- the exact pickup step and the next-session plan required by SI19;
 - the branches and worktrees in use;
 - for herdr-core or Herdr tabs, the route, the registry `runs/<run>/workers.json` and the IDs still running. On herdr-core include the recorded hc session so the next conductor can reach it. For a Codex tab awaiting its first prompt, identify its MCP check in the ledger or record where the check stopped;
 - the counters the run keeps: next decision number, next question number, last message id;
@@ -83,6 +83,7 @@ Say, through the channels the standing instructions name, the terminal included:
 
 - that now is a good moment to switch, and which trigger fired;
 - what was finished;
+- the next-session plan from the handover (SI19);
 - the prompt's path and the start command.
 
 Then end the turn and wait. If the user says to continue instead, carry on and check again at the next integration.

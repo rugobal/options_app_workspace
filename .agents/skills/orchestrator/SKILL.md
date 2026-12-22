@@ -14,7 +14,7 @@ With workers running and nothing left to plan or brief, wait for them. If your h
 
 Everything that must outlive a compaction or the session sits under `.scratch/orchestrator/` at the workspace root, which the root `.gitignore` ignores (`/.scratch/`), so none of it is committed:
 
-- `standing-instructions.md`: the user's lasting instructions on how you work, kept across runs. Worker choices live in `workers.md`, never here. When the user gives a new lasting instruction, rewrite the matching item with their words and the date, as for `workers.md`.
+- `standing-instructions.md`: the user's lasting instructions on how you work, kept across runs. Worker choices live in `workers.md`, never here. When the user gives a new lasting instruction, rewrite the matching item so it states the whole current rule, with the date, replacing the old wording rather than adding to it; the user's exact words go in the ledger.
 - `workers.md`: the worker setting ([section 2](#2-the-worker-setting)), kept across runs.
 - `runs/<date>-<slug>/rules.md`: the run's shared worker rules ([section 3](#3-brief-a-worker)).
 - `runs/<date>-<slug>/ledger.md`: first line `Run: open` or `Run: closed`, then a `session started <time>` line per session continuing the run and a `context compacted` line after each compaction, then one row per task: id, title, depends on, provider and tier, worker (Claude agent ID; background Bash task ID, or on the herdr-core and Herdr routes the worker id and its background `prompt` or `wait` task ID; plus per attempt a companion Codex worker's job ID, a mode B worker's session ID, a Claude or DeepSeek session ID, or an Antigravity conversation ID and scope), checkout and branch, state (planned, running, checking, correcting, accepted, integrated, held), commit, and for a companion Codex worker its runtime cleanup (pending, stopped, or skipped with reason; a mode B Codex worker has none).
@@ -340,6 +340,21 @@ Follow the owner's desktop app instructions in `~/.config/herdr-app/AGENTS.local
 On any route, give a task whose tests need hc to a non-Codex provider. A sandboxed Codex worker can neither reach herdr-core nor start a test core. If the worker setting allows only Codex, hold that task as in §2.
 
 A background `prompt` or `wait` that ends wakes you only if your harness continues on a background shell's exit. A Codex conductor's harness does not do that, and neither does a Pi conductor's harness. On Pi and Codex, keep your turn going while any of them runs: run a foreground polling loop (or at least every five minutes read each one's output and run `"<hc-worker>" status --run "<run>"`) and collect each result as it lands. On Pi this polling is mandatory so the behaviour is kept in every session. Never end your turn while a prompt or wait runs. End your turn only when none runs.
+
+### Switch the conductor in place (`/new` + next prompt)
+
+The conductor can clear its own context and start the next session in the same terminal, without asking the owner to type `/new`: use [conductor-switch-pi.sh](scripts/conductor-switch-pi.sh). It waits for the terminal's Pi to be quiet (three checks, 10 s apart, same foreground PID), sends `/new` with `hc send`, waits for the new session to be idle, then pastes the prepared prompt file and succeeds when the new Pi reports `working`. The script is detached with `systemd-run`, so it outlives the end of the current turn.
+
+1. Write the injection file from `next-session-prompt.md`: a first paragraph telling the new session to announce itself to the owner (plain English, Telegram and terminal word for word), then the whole `Prompt for the new conductor` section. Keep it non-empty and under the `hc send` size limit (100000 bytes).
+2. Launch it detached from the workspace root, e.g.:
+
+   ```sh
+   systemd-run --user --unit="conductor-switch-$(date +%H%M)" --collect \
+     --property="WorkingDirectory=$PWD" \
+     "$PWD/.agents/skills/orchestrator/scripts/conductor-switch-pi.sh" t2d <prompt-file> <log-file>
+   ```
+
+   The terminal argument is the conductor's hc terminal id (here `t2d`). The script refuses a missing or empty prompt file, exits if the foreground PID changes before `/new`, retries the prompt up to three times, and logs each step to `<log-file>` (exit 0 when the new conductor is working). Leave the terminal alone after launching: do not type, poll or touch its pane; the script owns the switch. Check that the systemd unit started and the log has its first line, then finish your turn so the terminal becomes idle. Confirm the unit ran (`systemctl --user status <unit>`) and the new session's announcement arrives, or read `<log-file>` if it did not.
 
 **Mode A runs a headless worker in a tab: the default for providers other than Claude and Codex, unless `workers.md` says otherwise.**
 
