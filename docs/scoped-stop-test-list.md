@@ -66,7 +66,3 @@ Mark a line by changing `- [ ]` to `- [x]`, add the date and a one-line result o
 ## Notes / things seen while testing
 
 -
-
-## UI changes requested (write down now; fix after the stop tests)
-
-- [ ] Automation trades table: while a row shows the ring and "Closing" (or "closing"), do not show its status chips (e.g. "Partial") next to it — two indicators side by side looks bad (owner, 2026-12-22, screenshot `9b5fb2f8`). Show only the ring + "Closing" while closing.
