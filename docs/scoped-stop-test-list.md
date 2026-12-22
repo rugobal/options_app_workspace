@@ -29,7 +29,7 @@ Mark a line by changing `- [ ]` to `- [x]`, add the date and a one-line result o
 - [ ] B9 — SPX ratio calendar, Stop on Short Leg/s, Relative OCO
 - [ ] B10 — SPX double calendar (two expiries, both rights), Stop on Short Leg/s, Relative OCO
 - [ ] B11 — SPX ratio double calendar, Stop on Short Leg/s, Relative OCO
-- [ ] B12 — SPX reused-wing iron condor (Long Leg Behavior "Sell", leftover longs reused), Stop on Short Leg/s, Relative OCO
+- [ ] B12 — SPX reused-wing iron condor (Long Leg Behavior **Reuse for New Entry**, needs a fitting leftover long), Stop on Short Leg/s, Relative OCO — with "Sell" this would just be a normal iron condor
 
 ## C. Stop on Short Leg/s — other stop types on an SPX iron condor
 
