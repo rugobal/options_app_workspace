@@ -2243,7 +2243,9 @@ cmd_prompt() {
 # environment), the detail rows "    • Auth: …", "    • Tools: …", "    • Resources: …", "    • Resource
 # templates: …" in that order (a long value wraps onto rows of its own at column 0), and a blank row.
 # Below the cell only Codex's input area follows: blank rows, a right-aligned notice (5 or more leading
-# spaces; a list row has at most 4), then the composer "›". hc read can prepend or append its own notes
+# spaces; a list row has at most 4), an optional "  Local  ^x b cycle" composer header bar (only when
+# it occupies that same slot directly above the composer on both before and after screens), then the
+# composer "›". hc read can prepend or append its own notes
 # starting with "[hc] " (e.g. "[hc] incomplete: ...", "[hc] only its screen: ..."); strip_hc drops
 # leading and trailing blank and "[hc] " rows before parsing, without hiding a stray row inside the
 # list. A list is this call's only when the screen held no list before the send (otherwise nothing is
@@ -2258,7 +2260,16 @@ def strip_hc:
 def rows: split("\n") | map(sub("\\s+$"; "")) | strip_hc;
 def heads: [to_entries[] | select(.value | test("^🔌\\s+MCP Tools$")) | .key];
 def pane_row: . == "" or test("^ {5}");
+# Current Codex draws "  Local  ^x b cycle" directly above the composer (separated from "›" only by
+# pane_row rows). Exclude it only when it sits in that exact slot on both before and after screens, so
+# it can neither spoof a missing bar nor mask output after the list.
+def composer_bar: . == "  Local  ^x b cycle";
 def composer: [to_entries[] | select(.value | startswith("›")) | .key] | last;
+def bar_index($c):
+  if $c == null then null
+  else ([.[:$c] | to_entries[] | select(.value | pane_row | not) | .key] | last) as $i
+    | if $i != null and (.[$i] | composer_bar) then $i else null end
+  end;
 def anchor($n): [.[:$n][] | select(pane_row | not)] | last;
 # A server row: NAME, an optional note of exactly " (environment WORD)" (one word of letters, digits,
 # _ or -), the colon, the status, the tool count. Any other text there, two notes or a note without
@@ -2284,14 +2295,19 @@ def step($row):
       else .reason = "unexpected_row" end
   end;
 split("\u0000") | (.[0] | rows) as $b | (.[1] | rows) as $r | ($r | heads) as $h | ($r | composer) as $c
+| ($b | composer) as $bc
+| ($b | bar_index($bc)) as $bb
+| ($r | bar_index($c)) as $rb
+| (if $bb != null and $rb != null then $bb else ($bc // ($b | length)) end) as $bend
+| (if $bb != null and $rb != null then $rb else $c end) as $rend
 | if ($b | heads) != [] then {reason: "list_on_screen"}
   elif $h == [] then {reason: "no_heading"}
   elif ($h | length) > 1 then {reason: "more_than_one_list"}
   elif $c == null or $c < $h[0] then {reason: "no_composer_below"}
   elif $h[0] < 2 or $r[$h[0] - 2] != "/mcp" or $r[$h[0] - 1] != "" then {reason: "no_echo"}
-  elif ($r | anchor($h[0] - 2)) != ($b | anchor($b | composer // length)) then {reason: "not_new"}
+  elif ($r | anchor($h[0] - 2)) != ($b | anchor($bend)) then {reason: "not_new"}
   else
-    reduce $r[$h[0] + 1:$c][] as $row ({at: "start", groups: [], next: 0, key: null, reason: null};
+    reduce $r[$h[0] + 1:$rend][] as $row ({at: "start", groups: [], next: 0, key: null, reason: null};
       if .at == "start" then (if $row == "" then .at = "between" else .reason = "unexpected_row" end)
       else step($row) end)
     | if .reason != null then {reason}
